@@ -1,0 +1,567 @@
+rules_version = '2';
+
+// Campionato Artisan F1: Cloud Firestore security rules (docs/ARCHITECTURE.md sections 6 and 7).
+//
+// They allow exactly the reads and writes of js/store/api.js and deny everything else.
+// - Organizers (leagues/{lid}.adminUids) are trusted with their league: their writes are checked for the
+//   fields api.js writes, their types and the immutable fields, not for the tournament phases (api.js does).
+// - Players are held to the rulebook: decks and lists only their own, lists (with their Moxfield link and the
+//   salt of their fingerprint) hidden until the reveal, no new decks after the GP 1 reveal, picks only in
+//   their turn of the draft, results only for their own matches.
+//
+// Conventions:
+// - Creates and updates check the organizer with getAfter(league), so the documents written by the
+//   createLeague batch (invite, GP 1, the organizer's participant) see the league created by that batch.
+//   Reads and deletes check it with get(league).
+// - Every serverTimestamp() of a request equals request.time. gps/{n}.revealAt is a Timestamp or null.
+// - Names: api.js trims them and counts UTF-16 units; size() here counts characters, never more than those
+//   units, so the same maximum lengths hold (minimums are relaxed to "not empty").
+// - Document reads (get/getAfter/exists) are limited to 10 per write and 20 per batch or transaction, and
+//   Firestore only says repeated reads "may be cached". Every organizer write reads the league once, so a
+//   batch of organizer writes must stay within 20 writes: startRace deletes stale matches in batches of 19,
+//   writes its matches in batches of 5 (a match create is the heaviest check) and then the GP, deleteLeague
+//   deletes in batches of 19 documents. The other batches of api.js read at most 6 documents.
+//
+// Keep in sync with js/store/api.js and check with "bash scripts/test-rules.sh" (and its "mutations" mode,
+// tests/rules). Publish from the Firebase console (Firestore, Rules tab) or with
+// "firebase deploy --only firestore:rules" (see firebase.json).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ======================================================================== generic helpers
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // The signed-in user has this uid.
+    function isUser(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    // The map has exactly these keys.
+    function hasExactly(m, fields) {
+      return m.keys().hasAll(fields) && m.keys().hasOnly(fields);
+    }
+
+    // The update adds, removes or changes only these top-level fields.
+    function changesOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    // A non-empty string of at most maxSize characters.
+    function isText(value, maxSize) {
+      return value is string && value.size() > 0 && value.size() <= maxSize;
+    }
+
+    // '' or a deck link as normalizeMoxfieldUrl (api.js) stores it.
+    function isMoxfieldUrl(value) {
+      return value is string
+        && (value == ''
+          || (value.size() <= 200 && value.matches('^https://moxfield[.]com/decks/[A-Za-z0-9_-]+$')));
+    }
+
+    // Best of three without draws: 2-0, 2-1, 1-2 or 0-2 (isValidScore in results.js).
+    function isScore(g1, g2) {
+      return g1 is int && g2 is int
+        && ((g1 == 2 && (g2 == 0 || g2 == 1)) || (g2 == 2 && (g1 == 0 || g1 == 1)));
+    }
+
+    // ======================================================================== documents of a league
+    // Ids are path segments: numbers go through string() before reaching these helpers.
+
+    function leagueAfter(lid) {
+      return getAfter(/databases/$(database)/documents/leagues/$(lid)).data;
+    }
+
+    function gpNow(lid, n) {
+      return get(/databases/$(database)/documents/leagues/$(lid)/gps/$(n)).data;
+    }
+
+    function deckNow(lid, deckId) {
+      return get(/databases/$(database)/documents/leagues/$(lid)/decks/$(deckId)).data;
+    }
+
+    function participantNow(lid, pid) {
+      return get(/databases/$(database)/documents/leagues/$(lid)/participants/$(pid)).data;
+    }
+
+    function inviteNow(lid) {
+      return get(/databases/$(database)/documents/leagues/$(lid)/private/invite).data;
+    }
+
+    function joinRequestAfter(lid, uid) {
+      return getAfter(/databases/$(database)/documents/leagues/$(lid)/joinRequests/$(uid)).data;
+    }
+
+    function decklistAfter(lid, listId) {
+      return getAfter(/databases/$(database)/documents/leagues/$(lid)/decklists/$(listId)).data;
+    }
+
+    // ======================================================================== roles and phases
+
+    function isAdminIn(league) {
+      return request.auth != null && request.auth.uid in league.adminUids;
+    }
+
+    // Organizer of the league, for reads and deletes.
+    function isAdminNow(lid) {
+      return request.auth != null
+        && request.auth.uid in get(/databases/$(database)/documents/leagues/$(lid)).data.adminUids;
+    }
+
+    // Organizer of the league, for creates and updates (also inside the createLeague batch).
+    function isAdminAfter(lid) {
+      return request.auth != null && request.auth.uid in leagueAfter(lid).adminUids;
+    }
+
+    // The lists of the GP are public: revealAt is set and has passed (isRevealed in phases.js).
+    function isRevealed(gp) {
+      return gp.get('revealAt', null) != null && request.time >= gp.revealAt;
+    }
+
+    // The GP accepts lists from deck owners: in development and not revealed (canSubmitLists in phases.js).
+    function acceptsLists(gp) {
+      return gp.status == 'development' && !isRevealed(gp);
+    }
+
+    // ======================================================================== leagues
+
+    function isSettings(s) {
+      return s is map
+        && s.gpCount is int && s.gpCount >= 1
+        && s.decksPerConstructor is int && s.decksPerConstructor >= 1;
+    }
+
+    // createLeague: the creator is the owner and the only organizer; the season starts at GP 1 with
+    // registrations open.
+    function isNewLeague(d) {
+      return request.auth != null
+        && hasExactly(d, ['name', 'ownerUid', 'adminUids', 'createdAt', 'status', 'registrationOpen',
+          'currentGp', 'settings'])
+        && isText(d.name, 60)
+        && d.ownerUid == request.auth.uid
+        && d.adminUids is list && d.adminUids.size() == 1 && d.adminUids[0] == request.auth.uid
+        && d.createdAt == request.time
+        && d.status == 'active'
+        && d.registrationOpen == true
+        && d.currentGp == 1
+        && isSettings(d.settings);
+    }
+
+    // updateLeague, completeGp and reopenGp (organizers): ownerUid and createdAt never change; adminUids
+    // changes only by the owner and keeps the owner.
+    function isLeagueUpdate() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return isAdminIn(before)
+        && changesOnly(['name', 'registrationOpen', 'settings', 'adminUids', 'currentGp', 'status'])
+        && isText(after.name, 60)
+        && after.registrationOpen is bool
+        && isSettings(after.settings)
+        && after.currentGp is int && after.currentGp >= 1
+        && after.status in ['active', 'finished']
+        && (after.adminUids == before.adminUids
+          || (isUser(before.ownerUid) && after.adminUids is list && before.ownerUid in after.adminUids));
+    }
+
+    // ======================================================================== participants
+
+    // A participant as createLeague, joinLeague and addManagedParticipant write it; constructors start
+    // from GP 1.
+    function isNewParticipant(d) {
+      return hasExactly(d, ['uid', 'displayName', 'isConstructor', 'active', 'managed', 'joinedAt', 'joinedGp'])
+        && isText(d.displayName, 40)
+        && d.isConstructor is bool
+        && d.active == true
+        && d.joinedAt == request.time
+        && d.joinedGp is int && d.joinedGp >= 1
+        && (!d.isConstructor || d.joinedGp == 1);
+    }
+
+    // joinLeague (batch with joinRequests/{uid}): the league is active and open, the code written by the
+    // same batch equals the secret invite code, joinedGp is the current GP while it is in development (else
+    // the next one, within the season) and the constructor role is only possible before the GP 1 lists are
+    // public.
+    function isSelfJoin(lid, uid, d) {
+      let league = leagueAfter(lid);
+      let current = gpNow(lid, string(league.currentGp));
+      return league.status == 'active'
+        && league.registrationOpen == true
+        && joinRequestAfter(lid, uid).code == inviteNow(lid).code
+        && d.joinedGp == (current.status == 'development' ? league.currentGp : league.currentGp + 1)
+        && d.joinedGp <= league.settings.gpCount
+        && (!d.isConstructor || !isRevealed(current));
+    }
+
+    // updateParticipant by an organizer.
+    function isAdminParticipantUpdate() {
+      let after = request.resource.data;
+      return changesOnly(['displayName', 'isConstructor', 'active', 'joinedGp'])
+        && isText(after.displayName, 40)
+        && after.isConstructor is bool
+        && after.active is bool
+        && after.joinedGp is int && after.joinedGp >= 1;
+    }
+
+    // updateParticipant by the participant: only their name.
+    function isOwnNameUpdate(pid) {
+      return isUser(pid)
+        && resource.data.uid == pid
+        && changesOnly(['displayName'])
+        && isText(request.resource.data.displayName, 40);
+    }
+
+    // ======================================================================== decks
+
+    // saveDeckMeta (create): id `${ownerId}_${slot}`, slot within decksPerConstructor, owner a constructor
+    // of the league; an organizer creates any constructor's decks, a constructor their own only until the GP 1
+    // lists are public (a later deck would be built knowing every published list).
+    function isNewDeck(lid, deckId, d) {
+      let league = leagueAfter(lid);
+      return hasExactly(d, ['ownerId', 'slot', 'name', 'active', 'submissions', 'createdAt'])
+        && d.ownerId is string
+        && d.slot is int && d.slot >= 1 && d.slot <= league.settings.decksPerConstructor
+        && deckId == d.ownerId + '_' + string(d.slot)
+        && isText(d.name, 60)
+        && d.active == true
+        && d.submissions is map && d.submissions.size() == 0
+        && d.createdAt == request.time
+        && (isAdminIn(league) || (isUser(d.ownerId) && !isRevealed(gpNow(lid, '1'))))
+        && participantNow(lid, d.ownerId).isConstructor == true;
+    }
+
+    // setDeckActive, saveDeckMeta and saveDecklist by an organizer.
+    function isAdminDeckUpdate() {
+      let after = request.resource.data;
+      return changesOnly(['name', 'active', 'submissions'])
+        && isText(after.name, 60)
+        && after.active is bool
+        && after.submissions is map;
+    }
+
+    // saveDeckMeta (update) by the deck owner, still a constructor: the name, frozen once the GP 1 lists are
+    // public.
+    function isOwnDeckMetaUpdate(lid) {
+      let before = resource.data;
+      let after = request.resource.data;
+      return isUser(before.ownerId)
+        && changesOnly(['name'])
+        && isText(after.name, 60)
+        && participantNow(lid, before.ownerId).isConstructor == true
+        && (after.name == before.name || !isRevealed(gpNow(lid, '1')));
+    }
+
+    // The deck may get a list of GP `gp` from its owner: GP 1, or a deck with a version of another (earlier)
+    // GP to count the changes against. From GP 2 on, a deck without one enters only by organizer decision.
+    function hasEarlierVersion(deck, gp) {
+      return gp == '1' || deck.submissions.size() > (gp in deck.submissions ? 1 : 0);
+    }
+
+    // saveDecklist by the deck owner (batch with the decklist): only the receipt of the current GP
+    // changes, while that GP accepts lists, and it matches the list written by the same batch.
+    function isOwnSubmission(lid, deckId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let league = leagueAfter(lid);
+      let gp = string(league.currentGp);
+      let entry = after.submissions[gp];
+      return isUser(before.ownerId)
+        && changesOnly(['submissions'])
+        && after.submissions.diff(before.submissions).affectedKeys().hasOnly([gp])
+        && league.status == 'active'
+        && hasEarlierVersion(before, gp)
+        && acceptsLists(gpNow(lid, gp))
+        && hasExactly(entry, ['fingerprint', 'at', 'changes', 'mainCount', 'sideCount', 'by'])
+        && entry.at == request.time
+        && entry.by == request.auth.uid
+        && (entry.changes == null || entry.changes is int)
+        && entry.mainCount is int
+        && entry.sideCount is int
+        && isWrittenNow(decklistAfter(lid, deckId + '_' + gp), entry.fingerprint);
+    }
+
+    // The list version was written by this very request (same batch) with this fingerprint.
+    function isWrittenNow(version, fingerprint) {
+      return version.fingerprint == fingerprint
+        && version.submittedBy == request.auth.uid
+        && version.submittedAt == request.time;
+    }
+
+    // ======================================================================== decklists
+
+    // saveDecklist: id `${deckId}_${gp}`, ownerId of the deck, submitted now by the writer, with the
+    // version's Moxfield link ('' or a deck link) and the salt of its fingerprint (both hidden like the list);
+    // organizers at any time, the deck owner only for the current GP while it accepts lists and, from GP 2 on,
+    // for a deck that already has a list of an earlier GP.
+    function isDecklistWrite(lid, listId) {
+      let d = request.resource.data;
+      let league = leagueAfter(lid);
+      let deck = deckNow(lid, d.deckId);
+      return request.auth != null
+        && hasExactly(d, ['deckId', 'ownerId', 'gp', 'main', 'side', 'raw', 'moxfieldUrl', 'salt', 'fingerprint',
+          'submittedBy', 'submittedAt'])
+        && d.deckId is string
+        && d.gp is int && d.gp >= 1
+        && listId == d.deckId + '_' + string(d.gp)
+        && d.ownerId == deck.ownerId
+        && d.main is list && d.side is list
+        && d.main.size() + d.side.size() > 0
+        && d.main.size() <= 10000 && d.side.size() <= 10000
+        && d.raw is string && d.raw.size() <= 20000
+        && isMoxfieldUrl(d.moxfieldUrl)
+        && d.salt is string && d.salt.matches('^[0-9a-f]{32}$')
+        && d.fingerprint is string && d.fingerprint.matches('^[0-9a-f]{64}$')
+        && d.submittedBy == request.auth.uid
+        && d.submittedAt == request.time
+        && (isAdminIn(league)
+          || (isUser(deck.ownerId)
+            && league.status == 'active'
+            && d.gp == league.currentGp
+            && hasEarlierVersion(deck, string(d.gp))
+            && acceptsLists(gpNow(lid, string(d.gp)))));
+    }
+
+    // ======================================================================== gps
+
+    // newGpDoc (phases.js): GP 1 with the league, GP n+1 when GP n is completed.
+    function isNewGp(n, d) {
+      return n.matches('^[1-9][0-9]{0,2}$')
+        && hasExactly(d, ['number', 'status', 'date', 'revealAt', 'draftOrder', 'dice', 'orderMethod', 'picks',
+          'pickedDeckIds', 'pilots', 'deckByPilot', 'tiebreaks', 'penalties', 'final', 'startedAt',
+          'completedAt'])
+        && d.number == int(n)
+        && d.status == 'development'
+        && d.revealAt == null
+        && d.draftOrder is list && d.draftOrder.size() == 0
+        && d.picks is list && d.picks.size() == 0
+        && d.pickedDeckIds is list && d.pickedDeckIds.size() == 0;
+    }
+
+    // Organizer updates (setGpSchedule, startDraft, picks for any pilot, undoLastPick, startRace,
+    // setTiebreak, penalties, completeGp, reopenGp): the number never changes, revealAt stays a Timestamp
+    // or null.
+    function isAdminGpUpdate() {
+      let after = request.resource.data;
+      return after.number == resource.data.number
+        && after.status in ['development', 'draft', 'racing', 'completed']
+        && (after.get('revealAt', null) == null || after.revealAt is timestamp)
+        && after.draftOrder is list
+        && after.picks is list
+        && after.pickedDeckIds is list;
+    }
+
+    // makePick by the pilot on turn, for themselves: exactly one pick appended to picks and pickedDeckIds;
+    // the deck is in the league, active, has a list, is not picked yet and is not the deck the pilot played
+    // in the previous GP.
+    function isOwnPick(lid, n) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let turn = before.picks.size();
+      let pick = after.picks[turn];
+      return before.status == 'draft'
+        && changesOnly(['picks', 'pickedDeckIds'])
+        && turn < before.draftOrder.size()
+        && before.draftOrder[turn] == request.auth.uid
+        && after.picks == before.picks.concat([pick])
+        && after.pickedDeckIds == before.pickedDeckIds.concat([pick.deckId])
+        && hasExactly(pick, ['pid', 'deckId', 'at', 'by'])
+        && pick.pid == request.auth.uid
+        && pick.by == request.auth.uid
+        && pick.at is number
+        && pick.deckId is string
+        && !(pick.deckId in before.pickedDeckIds)
+        && isDraftable(deckNow(lid, pick.deckId))
+        && (n == '1' || !playedBy(gpNow(lid, string(int(n) - 1)), pick.deckId));
+    }
+
+    // Not withdrawn and with a list. While GP n is in draft it is the current GP, so every list version
+    // of a deck is for a GP <= n.
+    function isDraftable(deck) {
+      return deck.get('active', true) != false && 'submissions' in deck && deck.submissions.size() > 0;
+    }
+
+    // The signed-in pilot played this deck in that GP (deckByPilot is frozen when the race starts).
+    function playedBy(gp, deckId) {
+      return 'deckByPilot' in gp && gp.deckByPilot.get(request.auth.uid, null) == deckId;
+    }
+
+    // ======================================================================== matches
+
+    // buildMatches (schedule.js) as startRace writes it: id `g${gp}-r${round}-${table}`, no result yet.
+    function isNewMatch(mid, d) {
+      return hasExactly(d, ['gp', 'round', 'table', 'p1', 'p2', 'g1', 'g2', 'status', 'reports', 'adminResult',
+          'confirmedAt', 'updatedAt', 'updatedBy'])
+        && d.gp is int && d.round is int && d.table is string
+        && mid == 'g' + string(d.gp) + '-r' + string(d.round) + '-' + d.table
+        && d.p1 is string && d.p2 is string && d.p1 != d.p2
+        && d.g1 == null && d.g2 == null
+        && d.status == 'pending'
+        && d.reports is map && d.reports.size() == 0
+        && d.adminResult == null;
+    }
+
+    // adminSetResult, clearResult and reports on behalf of a player (organizers): players, GP, round and
+    // table never change.
+    function isAdminMatchUpdate() {
+      return changesOnly(['g1', 'g2', 'status', 'reports', 'adminResult', 'confirmedAt', 'updatedAt', 'updatedBy'])
+        && request.resource.data.status in ['pending', 'reported', 'confirmed', 'disputed']
+        && request.resource.data.reports is map;
+    }
+
+    // reportResult by a player of the match while its GP is racing: only their own report changes and the
+    // result follows from the reports as applyReport (results.js) computes it.
+    function isOwnReport(lid) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let me = request.auth.uid;
+      let mine = after.reports[me];
+      let opponent = me == before.p1 ? before.p2 : before.p1;
+      return (me == before.p1 || me == before.p2)
+        && changesOnly(['reports', 'g1', 'g2', 'status', 'confirmedAt', 'updatedAt', 'updatedBy'])
+        && after.reports.diff(before.reports).affectedKeys().hasOnly([me])
+        && hasExactly(mine, ['g1', 'g2', 'at', 'by'])
+        && isScore(mine.g1, mine.g2)
+        && mine.by == me
+        && mine.at is number
+        && after.updatedAt == mine.at
+        && after.updatedBy == me
+        && isReportOutcome(before, after, mine, after.reports.get(opponent, null))
+        && gpNow(lid, string(before.gp)).status == 'racing';
+    }
+
+    // Result fields after a player's report: an organizer's result stays (confirmed); otherwise 'reported'
+    // until the opponent's report, then 'confirmed' when both scores agree (confirmedAt kept if it was
+    // already confirmed with that score) or 'disputed' (g1/g2 = the latest report).
+    function isReportOutcome(before, after, mine, other) {
+      return before.get('adminResult', null) != null
+        ? (after.g1 == before.adminResult.g1
+          && after.g2 == before.adminResult.g2
+          && after.status == 'confirmed'
+          && after.confirmedAt == (before.confirmedAt != null ? before.confirmedAt : mine.at))
+        : (after.g1 == mine.g1
+          && after.g2 == mine.g2
+          && ((other == null || !isScore(other.g1, other.g2))
+            ? (after.status == 'reported' && after.confirmedAt == null)
+            : ((other.g1 == mine.g1 && other.g2 == mine.g2)
+              ? (after.status == 'confirmed'
+                && after.confirmedAt == (isConfirmedAs(before, mine) ? before.confirmedAt : mine.at))
+              : (after.status == 'disputed' && after.confirmedAt == null))));
+    }
+
+    function isConfirmedAs(before, mine) {
+      return before.status == 'confirmed'
+        && before.g1 == mine.g1
+        && before.g2 == mine.g2
+        && before.confirmedAt != null;
+    }
+
+    // ======================================================================== match blocks
+
+    // users/{uid}: the user's list of leagues (createLeague, joinLeague, listMyLeagues, deleteLeague).
+    // Only that user reads and writes it.
+    match /users/{uid} {
+      allow get: if isUser(uid);
+      allow create, update: if isUser(uid)
+        && request.resource.data.keys().hasOnly(['displayName', 'leagues'])
+        && (!('displayName' in request.resource.data) || request.resource.data.displayName is string)
+        && (!('leagues' in request.resource.data) || request.resource.data.leagues is list);
+    }
+
+    // leagues/{lid}: public for anyone with the link (no listing of every league). Created by createLeague,
+    // updated by organizers, deleted by the owner as the last step of deleteLeague.
+    match /leagues/{lid} {
+      allow get: if true;
+      allow create: if isNewLeague(request.resource.data);
+      allow update: if isLeagueUpdate();
+      allow delete: if isUser(resource.data.ownerUid);
+
+      // private/invite: the secret invite code, organizers only (createLeague, getInviteCode,
+      // regenerateInviteCode, deleteLeague).
+      match /private/{docId} {
+        allow get: if docId == 'invite' && isAdminNow(lid);
+        allow create, update: if docId == 'invite'
+          && isAdminAfter(lid)
+          && hasExactly(request.resource.data, ['code'])
+          && request.resource.data.code is string
+          && request.resource.data.code.matches('^[A-Z0-9]{6,32}$');
+        allow delete: if isAdminNow(lid);
+      }
+
+      // joinRequests/{uid}: the invite code typed by a user who joins (joinLeague batch), which the
+      // participant rule compares with the secret one. Read by that user and organizers; listed and
+      // deleted by organizers (deleteLeague).
+      match /joinRequests/{uid} {
+        allow get: if isUser(uid) || isAdminNow(lid);
+        allow list: if isAdminNow(lid);
+        allow create, update: if isUser(uid)
+          && hasExactly(request.resource.data, ['code', 'at'])
+          && isText(request.resource.data.code, 64)
+          && request.resource.data.at == request.time
+          && leagueAfter(lid).registrationOpen == true;
+        allow delete: if isAdminNow(lid);
+      }
+
+      // participants/{pid}: public. Created by organizers (managed 'm_' participants, or themselves in
+      // createLeague) or by self-join with the invite code; renamed by the participant; otherwise changed
+      // and deleted by organizers.
+      match /participants/{pid} {
+        allow read: if true;
+        allow create: if isNewParticipant(request.resource.data)
+          && ((pid.matches('^m_[A-Za-z0-9]+$')
+              && request.resource.data.uid == null
+              && request.resource.data.managed == true
+              && isAdminAfter(lid)
+              && request.resource.data.joinedGp <= leagueAfter(lid).settings.gpCount)
+            || (isUser(pid)
+              && request.resource.data.uid == pid
+              && request.resource.data.managed == false
+              && (isAdminAfter(lid) || isSelfJoin(lid, pid, request.resource.data))));
+        allow update: if (isAdminAfter(lid) && isAdminParticipantUpdate()) || isOwnNameUpdate(pid);
+        allow delete: if isAdminNow(lid);
+      }
+
+      // decks/{deckId}: public (name, owner and the receipts of the list versions; no link to the hidden list).
+      // Created and renamed by their owner (a constructor) or organizers; the owner adds the receipt of each
+      // list version; organizers also withdraw and delete them.
+      match /decks/{deckId} {
+        allow read: if true;
+        allow create: if isNewDeck(lid, deckId, request.resource.data);
+        allow update: if (isAdminAfter(lid) && isAdminDeckUpdate())
+          || isOwnDeckMetaUpdate(lid)
+          || isOwnSubmission(lid, deckId);
+        allow delete: if isAdminNow(lid);
+      }
+
+      // decklists/{deckId}_{gp}: hidden until the reveal of their GP (list, Moxfield link and fingerprint
+      // salt), except to the deck owner and to whoever submitted them (an organizer sees only the lists they
+      // forced); never listed. A missing list reads as null. Written by saveDecklist, deleted by organizers.
+      match /decklists/{listId} {
+        allow get: if resource == null
+          || isUser(resource.data.submittedBy)
+          || isUser(resource.data.ownerId)
+          || isRevealed(gpNow(lid, string(resource.data.gp)));
+        allow create, update: if isDecklistWrite(lid, listId);
+        allow delete: if isAdminNow(lid);
+      }
+
+      // gps/{n}: public. Created and changed by organizers; a pilot only adds their own pick in their turn.
+      match /gps/{n} {
+        allow read: if true;
+        allow create: if isAdminAfter(lid) && isNewGp(n, request.resource.data);
+        allow update: if (isAdminAfter(lid) && isAdminGpUpdate()) || (signedIn() && isOwnPick(lid, n));
+        allow delete: if isAdminNow(lid);
+      }
+
+      // matches/{mid}: public. Created by startRace and corrected by organizers; a player only reports the
+      // result of their own match while its GP is racing.
+      match /matches/{mid} {
+        allow read: if true;
+        allow create: if isAdminAfter(lid) && isNewMatch(mid, request.resource.data);
+        allow update: if (isAdminAfter(lid) && isAdminMatchUpdate()) || (signedIn() && isOwnReport(lid));
+        allow delete: if isAdminNow(lid);
+      }
+    }
+  }
+}

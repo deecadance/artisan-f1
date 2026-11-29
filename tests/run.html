@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Test in corso…</title>
+  <style>
+    body { font: 14px/1.45 ui-monospace, Consolas, monospace; margin: 16px; background: #fff; color: #111; }
+    @media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } }
+  </style>
+</head>
+<body>
+  <h1 style="font-family: system-ui, sans-serif; font-size: 18px;">Campionato Artisan F1 — unit test</h1>
+  <p style="font-family: system-ui, sans-serif;">Aggiungi <code>?filter=parola</code> all'indirizzo per eseguire solo alcuni test.</p>
+  <pre id="results">running…</pre>
+  <pre id="errors"></pre>
+  <script>
+    // Surface load/syntax errors (they would otherwise leave the page stuck on "running…").
+    function reportError(msg) { document.getElementById('errors').textContent += 'PAGE ERROR: ' + msg + '\n'; }
+    window.addEventListener('error', function (e) { reportError((e.message || 'load error') + ' @ ' + (e.filename || (e.target && (e.target.src || e.target.href)) || '?') + ':' + (e.lineno || 0)); }, true);
+    window.addEventListener('unhandledrejection', function (e) { reportError('unhandled rejection: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason)); });
+  </script>
+  <script type="module" src="./runner.js"></script>
+</body>
+</html>

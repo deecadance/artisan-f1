@@ -1,0 +1,7 @@
+.test-profile/
+.claude/settings.local.json
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+tests/rules/rules-text.js

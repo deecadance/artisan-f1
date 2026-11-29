@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Campionato Artisan F1</title>
+  <meta name="description" content="Campionato Artisan F1 di Magic: The Gathering: consegna dei mazzi, draft, gare all'italiana e classifiche piloti e costruttori.">
+  <meta name="theme-color" content="#15151e">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Titillium+Web:ital,wght@0,400;0,600;0,700;0,900;1,700;1,900&display=swap">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/htm@3.1.1/preact/standalone.module.js" crossorigin>
+</head>
+<body>
+  <div id="app">
+    <div class="boot">
+      <div class="boot-flag" aria-hidden="true"></div>
+      <p>Caricamento del campionato…</p>
+    </div>
+  </div>
+  <noscript><p class="boot">Per usare il Campionato Artisan F1 serve JavaScript.</p></noscript>
+  <script>
+    // Runs when js/main.js or one of its imports (e.g. Preact from the CDN) cannot be downloaded:
+    // main.js never starts, so the boot screen is replaced here with an error and a retry button.
+    function af1BootFailed() {
+      var app = document.getElementById('app');
+      if (!app) return;
+      app.innerHTML =
+        '<div class="boot boot-error">' +
+        '<p>Impossibile caricare il Campionato Artisan F1.</p>' +
+        '<p class="small muted">Controlla la connessione e riprova. Se il problema continua, prova da un’altra rete: alcune reti bloccano cdn.jsdelivr.net, da cui l’app scarica una sua parte.</p>' +
+        '<button type="button" class="btn btn-primary" onclick="location.reload()">Riprova</button>' +
+        '</div>';
+    }
+  </script>
+  <script type="module" src="js/main.js" onerror="af1BootFailed()"></script>
+</body>
+</html>
