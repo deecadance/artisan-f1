@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the unit tests in headless Microsoft Edge (or Chrome) - no Node.js needed.
 # Usage:  bash scripts/test.sh            # all tests
-#         bash scripts/test.sh draft      # only tests whose "file :: name" contains "draft"
+#         bash scripts/test.sh scoring    # only tests whose "file :: name" contains "scoring"
 # Exit code 0 = all passed, 1 = failures (or the runner did not finish).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

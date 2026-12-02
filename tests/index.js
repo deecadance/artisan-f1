@@ -8,11 +8,13 @@ import './validate.test.js';
 import './changes.test.js';
 // tournament logic
 import './phases.test.js';
-import './schedule.test.js';
+import './settings.test.js';
 import './results.test.js';
-import './gpStandings.test.js';
-import './season.test.js';
+import './scoring.test.js';
 import './draft.test.js';
+import './swiss.test.js';
+// league context of the views (rounds of a GP, draft state)
+import './derive.test.js';
 // storage + domain API
 import './docstore-local.test.js';
 import './api.test.js';

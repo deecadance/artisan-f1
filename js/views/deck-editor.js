@@ -68,9 +68,9 @@ export function moxfieldLinkOf(list) {
 }
 
 /**
- * Why a non-organizer can no longer deliver this deck slot, or null (organizers can always force a late deck).
- * Once the GP 1 lists are public a new deck cannot be created, and from GP 2 on a deck needs a list from an
- * earlier GP: api.saveDeckMeta and api.saveDecklist refuse both.
+ * Why this deck slot can no longer be delivered, or null. Organizers can always force a late deck; for everyone
+ * else, once the GP 1 lists are public a new deck cannot be created, and
+ * from GP 2 on a deck needs a list from an earlier GP: api.saveDeckMeta and api.saveDecklist refuse both.
  * @param {object} ctx league context
  * @param {object | null} deck
  * @param {number} [now]
@@ -442,7 +442,7 @@ function EditorForm({ ownerId, slot, deck, initial, onClose }) {
     </${Alert}>`;
   } else if (revealedNow) {
     intro = html`<${Alert} tone="info" icon="eye" title=${`Liste del GP ${gpNumber} già pubblicate`}>
-      <p>Come organizzatore puoi ancora correggerle finché non parte il draft: ogni modifica sarà subito visibile a tutti.</p>
+      <p>Come organizzatore puoi ancora correggerle finché non parte la gara: ogni modifica sarà subito visibile a tutti.</p>
     </${Alert}>`;
   } else if (gpNumber === 1) {
     intro = html`<p class="small muted mb-0">

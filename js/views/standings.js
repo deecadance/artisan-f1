@@ -1,10 +1,11 @@
-// Season standings: drivers' and constructors' championships plus a per-deck breakdown.
+// Season standings: drivers' and constructors' championships (match points) plus the decks' records, GP by GP
+// (with who drove each deck).
 import { html, useState } from '../ui/preact.js';
 import { Alert, Badge, Card, Position, Segmented } from '../ui/components.js';
 import { DeckChip, PlayerChip } from '../ui/chips.js';
 import { href, useLeague } from '../ui/hooks.js';
 import { Icon } from '../ui/icons.js';
-import { pointsTableFor } from '../logic/settings.js';
+import { matchPointsText, plural, signed } from '../ui/format.js';
 import { ChampionsBanner } from './overview.js';
 
 function gpNumbers(ctx) {
@@ -23,6 +24,8 @@ function PenaltyMark() {
   return html`<span title="Penalità di fair play: 0 punti in questo GP" style="color:var(--danger)"><${Icon} name="shield" size=${14} /></span>`;
 }
 
+const perGpOf = (row, n) => (row && row.perGp ? row.perGp[n] || row.perGp[String(n)] : null) || null;
+
 /* ---------------------------------------------------------------- drivers */
 
 function DriversTable() {
@@ -38,8 +41,9 @@ function DriversTable() {
           <th>Pilota</th>
           <th class="num">Punti</th>
           ${gps.map((n) => html`<${GpHead} key=${n} n=${n} ctx=${ctx} />`)}
-          <th class="center" title="GP vinti">Vitt.</th>
-          <th class="center" title="Secondi posti">2°</th>
+          <th class="center" title="GP vinti">GP vinti</th>
+          <th class="center" title="Match vinti e persi">V-S</th>
+          <th class="num" title="Differenza game (vinti meno persi)">Diff.</th>
         </tr>
       </thead>
       <tbody>
@@ -49,17 +53,19 @@ function DriversTable() {
             <td><${PlayerChip} pid=${r.pid} /></td>
             <td class="num"><span class="points">${r.points}</span></td>
             ${gps.map((n) => {
-              const g = r.perGp?.[n] || r.perGp?.[String(n)];
+              const g = perGpOf(r, n);
               if (!g) return html`<td key=${n} class="center muted">—</td>`;
-              return html`<td key=${n} class="center" title=${g.deckId ? `Con ${ctx.deckName(g.deckId)} di ${ctx.nameOf(g.deckOwnerId)}` : ''}>
+              const title = g.deckId ? `Con ${ctx.deckName(g.deckId)} di ${ctx.nameOf(g.deckOwnerId)}` : '';
+              return html`<td key=${n} class="center" title=${title}>
                 <div class="stack-sm" style="gap:2px;align-items:center">
                   <span class="strong num">${g.points}${g.penalized && html` <${PenaltyMark} />`}</span>
-                  <span class="tiny muted">${g.position ? `${g.position}°` : ''}</span>
+                  <span class="tiny muted">${g.position && !g.penalized ? `${g.position}°` : ''}</span>
                 </div>
               </td>`;
             })}
-            <td class="center num">${r.wins || 0}</td>
-            <td class="center num">${r.seconds || 0}</td>
+            <td class="center num">${r.gpWins || 0}</td>
+            <td class="center num nowrap">${r.matchWins}-${r.matchLosses}</td>
+            <td class="num">${signed(r.gameWins - r.gameLosses)}</td>
           </tr>`
         )}
       </tbody>
@@ -82,8 +88,9 @@ function ConstructorsTable() {
           <th>Costruttore</th>
           <th class="num">Punti</th>
           ${gps.map((n) => html`<${GpHead} key=${n} n=${n} ctx=${ctx} />`)}
-          <th class="center" title="GP vinti dai propri mazzi">Vitt.</th>
-          <th class="center" title="Secondi posti dei propri mazzi">2°</th>
+          <th class="center" title="GP vinti dalla scuderia">GP vinti</th>
+          <th class="center" title="Match vinti e persi dai propri mazzi">V-S</th>
+          <th class="num" title="Differenza game dei propri mazzi">Diff.</th>
         </tr>
       </thead>
       <tbody>
@@ -98,20 +105,24 @@ function ConstructorsTable() {
             </td>
             <td class="num"><span class="points">${r.points}</span></td>
             ${gps.map((n) => {
-              const g = r.perGp?.[n] || r.perGp?.[String(n)];
-              if (!g) return html`<td key=${n} class="center muted">—</td>`;
-              const detail = (g.decks || [])
-                .map((d) => `${ctx.deckName(d.deckId)}: ${d.points} pt (${ctx.nameOf(d.pilotId)}, ${d.position}°)`)
-                .join('\n');
-              return html`<td key=${n} class="center" title=${detail || 'Nessun mazzo scelto'}>
+              const g = perGpOf(r, n);
+              if (!g) {
+                // A completed GP without an entry: none of the team's decks raced in it.
+                const completed = ctx.gpByNumber[n]?.status === 'completed';
+                return html`<td key=${n} class="center tiny muted">${completed ? 'non corre' : '—'}</td>`;
+              }
+              const decks = g.decks || [];
+              const detail = decks.map((d) => `${ctx.deckName(d.deckId)}: ${plural(d.points, 'punto', 'punti')} (guidato da ${ctx.nameOf(d.pilotId)})`).join('\n');
+              return html`<td key=${n} class="center" title=${detail || 'Nessun mazzo in gara'}>
                 <div class="stack-sm" style="gap:2px;align-items:center">
                   <span class="strong num">${g.points}${g.penalized && html` <${PenaltyMark} />`}</span>
-                  <span class="tiny muted">${(g.decks || []).map((d) => `${d.position}°`).join(' + ') || 'non scelti'}</span>
+                  <span class="tiny muted nowrap">${decks.map((d) => d.points).join(' + ') || 'non corre'}</span>
                 </div>
               </td>`;
             })}
-            <td class="center num">${r.wins || 0}</td>
-            <td class="center num">${r.seconds || 0}</td>
+            <td class="center num">${r.gpWins || 0}</td>
+            <td class="center num nowrap">${r.matchWins}-${r.matchLosses}</td>
+            <td class="num">${signed(r.gameWins - r.gameLosses)}</td>
           </tr>`
         )}
       </tbody>
@@ -125,7 +136,13 @@ function DecksTable() {
   const ctx = useLeague();
   const stats = ctx.season?.decks || {};
   const gps = gpNumbers(ctx);
-  const decks = [...ctx.decks].sort((a, b) => (stats[b.id]?.points || 0) - (stats[a.id]?.points || 0));
+  const decks = [...ctx.decks]
+    .filter((d) => d.active !== false || stats[d.id]?.matchWins || stats[d.id]?.matchLosses)
+    .sort(
+      (a, b) =>
+        (stats[b.id]?.points || 0) - (stats[a.id]?.points || 0) ||
+        (stats[b.id]?.matchWins || 0) - (stats[a.id]?.matchWins || 0)
+    );
   if (!decks.length) return html`<p class="muted">Nessun mazzo consegnato.</p>`;
   return html`<div class="table-wrap">
     <table class="table">
@@ -133,6 +150,7 @@ function DecksTable() {
         <tr>
           <th>Mazzo</th>
           <th class="num">Punti</th>
+          <th class="center" title="Match vinti e persi">V-S</th>
           ${gps.map((n) => html`<${GpHead} key=${n} n=${n} ctx=${ctx} />`)}
         </tr>
       </thead>
@@ -142,14 +160,20 @@ function DecksTable() {
           return html`<tr key=${d.id} class=${d.ownerId === ctx.myPid ? 'is-me' : ''}>
             <td><${DeckChip} deckId=${d.id} /></td>
             <td class="num"><span class="points">${s?.points || 0}</span></td>
+            <td class="center num nowrap">${s?.matchWins || 0}-${s?.matchLosses || 0}</td>
             ${gps.map((n) => {
-              const g = s?.perGp?.[n] || s?.perGp?.[String(n)];
-              const completed = ctx.gpByNumber[n]?.status === 'completed';
-              if (!g) return html`<td key=${n} class="center tiny muted">${completed ? 'non scelto' : '—'}</td>`;
+              const g = perGpOf(s, n);
+              if (!g) {
+                const status = ctx.gpByNumber[n]?.status;
+                const raced = status === 'racing' || status === 'completed';
+                const pilot = raced ? ctx.pilotOfDeck(n, d.id) : null;
+                const text = raced && !pilot ? 'non scelto' : '—';
+                return html`<td key=${n} class="center tiny muted" title=${pilot ? `Lo guida ${ctx.nameOf(pilot)}` : undefined}>${text}</td>`;
+              }
               return html`<td key=${n} class="center">
                 <div class="stack-sm" style="gap:2px;align-items:center">
                   <span class="strong num">${g.points}</span>
-                  <span class="tiny muted">${ctx.nameOf(g.pilotId)}, ${g.position}°</span>
+                  <span class="tiny muted nowrap">${ctx.nameOf(g.pilotId)}</span>
                 </div>
               </td>`;
             })}
@@ -178,16 +202,12 @@ export function StandingsView() {
     constructors: 'Campionato costruttori',
     decks: 'Rendimento dei mazzi',
   };
-  // Hints follow this league's settings (points tables, decks per constructor), not the default rulebook values.
-  const p4 = pointsTableFor(4, ctx.settings);
-  const p5 = pointsTableFor(5, ctx.settings);
-  const decksEach = Math.max(1, Number(ctx.settings.decksPerConstructor) || 1);
-  const best = (table) => [...table].sort((a, b) => b - a).slice(0, decksEach).reduce((sum, v) => sum + v, 0);
-  const maxPerGp = Math.max(best(p4), best(p5));
+  // Hints follow this league's settings (match points), not the default rulebook values.
+  const points = matchPointsText(ctx.settings.matchPoints);
   const hints = {
-    drivers: `Il pilota prende i punti della sua posizione nel GP: ${p4.join('-')} (con cinque piloti ${p5.join('-')}).`,
-    constructors: `Ogni costruttore somma i punti fatti dai suoi mazzi, chiunque li abbia pilotati (da 0 a ${maxPerGp} per GP).`,
-    decks: 'Punti portati da ogni mazzo in ogni GP. I mazzi che nessuno sceglie non fanno punti.',
+    drivers: `Ogni match dà punti al pilota secondo il risultato (${points}); le sconfitte a tavolino valgono 0-2 e il riposo non dà punti. Sotto ai punti di ogni GP, il piazzamento nella serata.`,
+    constructors: 'Ogni costruttore somma i punti fatti dai mazzi della sua scuderia, chiunque li abbia guidati: sotto ai punti di ogni GP, quelli dei singoli mazzi.',
+    decks: 'Punti, match vinti e persi di ogni mazzo, chiunque l’abbia guidato, e quanti mazzi delle altre scuderie ha già incontrato. Un mazzo che non corre non fa punti in quel GP.',
   };
   return html`<div class="stack">
     <${ChampionsBanner} />
@@ -210,12 +230,13 @@ export function StandingsView() {
     <${Card} title="Come si rompono i pari merito" icon="info" tone="flat">
       <ol class="small" style="margin:0;padding-left:20px">
         <li>punti totali;</li>
-        <li>numero di GP vinti (per i costruttori: GP vinti dai propri mazzi);</li>
-        <li>numero di secondi posti;</li>
-        <li>miglior piazzamento nell’ultimo GP.</li>
+        <li>GP vinti (per i costruttori: GP vinti dalla scuderia);</li>
+        <li>match vinti (per i costruttori: dei propri mazzi);</li>
+        <li>differenza game, cioè game vinti meno game persi (per i costruttori: dei propri mazzi).</li>
       </ol>
       <p class="small muted" style="margin:8px 0 0">
-        Se resta la parità si condivide la posizione (=). Con una penalità di fair play il partecipante prende 0 punti in quel GP
+        Se resta la parità si condivide la posizione (=). Vince un GP chi fa più punti nella serata, a pari punti chi ha la differenza
+        game migliore; se la parità resta, la vittoria è condivisa. Con una penalità di fair play il partecipante prende 0 punti in quel GP
         in entrambe le classifiche <${PenaltyMark} />.
       </p>
     </${Card}>

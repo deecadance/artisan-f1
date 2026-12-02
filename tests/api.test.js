@@ -1,14 +1,16 @@
 // Integration tests of the domain API (js/store/api.js) and the demo seed (js/store/demo-seed.js) on the demo
 // DocStore + DemoAuth with in-memory storages, an injected clock and rng, and the bundled card pool.
+// The Swiss pairings depend on the injected rng and on the pilots' ids (random here), so the tests read the
+// pairings the API returns and compute what they expect from them.
 import { test, assert } from './harness.js';
 import bundled from '../data/cardpool.js';
 import { createPool } from '../js/logic/cards.js';
 import { serializeDecklist } from '../js/logic/decklist.js';
 import { validateDeck } from '../js/logic/validate.js';
-import { computeSeason } from '../js/logic/season.js';
-import { eligiblePilots, rollDiceOrder, standingsDraftOrder } from '../js/logic/draft.js';
-import { roundRobin } from '../js/logic/schedule.js';
+import { allowedDecks, rollDiceOrder } from '../js/logic/draft.js';
+import { computeGpResults, computeSeasonStandings } from '../js/logic/scoring.js';
 import { DEFAULT_SETTINGS } from '../js/logic/settings.js';
+import { newGpDoc } from '../js/logic/phases.js';
 import { fingerprintDecklist } from '../js/logic/hash.js';
 import {
   INVITE_ALPHABET,
@@ -18,15 +20,49 @@ import {
   normalizeMoxfieldUrl,
 } from '../js/store/api.js';
 import { createDemoAuth, createLocalDocStore, createMemoryStorage } from '../js/store/docstore-local.js';
-import { DEMO_DECK_NAMES, DEMO_PLAYERS, buildDemoDecklists, seedDemoLeague } from '../js/store/demo-seed.js';
+import {
+  DEMO_ABSENT,
+  DEMO_CONSTRUCTORS,
+  DEMO_DECK_NAMES,
+  DEMO_PLAYERS,
+  DEMO_STRENGTH,
+  buildDemoDecklists,
+  seedDemoLeague,
+} from '../js/store/demo-seed.js';
 
 const POOL = createPool(bundled);
 const DECKS = buildDemoDecklists(POOL);
 const START = Date.UTC(2026, 0, 10, 18, 0, 0);
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
+/** The constructors of the test leagues (two decks each, DECKS order). */
 const NAMES = ['Anna', 'Bruno', 'Carla', 'Dario'];
 const BASICS = new Set(['Plains', 'Island', 'Swamp', 'Mountain', 'Forest']);
+/** Settings as createLeague stores them by default: the match points, no GP points tables. */
+const STORED_SETTINGS = {
+  gpCount: 4,
+  decksPerConstructor: 2,
+  roundsPerGp: 3,
+  minMain: 60,
+  maxSide: 15,
+  maxCopies: 4,
+  maxChanges: 5,
+  sets: ['dsk', 'dft', 'eoe'],
+  matchPoints: [3, 2, 1, 0],
+};
+const FORFEITED = 'Questa partita è stata decisa a tavolino: solo un organizzatore può cambiarne il risultato.';
+/** Result fields of a match just created by startRace. */
+const NO_RESULT = {
+  g1: null,
+  g2: null,
+  status: 'pending',
+  reports: {},
+  adminResult: null,
+  forfeit: null,
+  confirmedAt: null,
+  updatedAt: null,
+  updatedBy: null,
+};
 
 /** Deterministic rng (mulberry32). */
 function seeded(seed) {
@@ -111,12 +147,18 @@ function rawDb(env) {
   return JSON.parse(env.storage.getItem('af1.demo.db') || '{}');
 }
 
+/** A RegExp matching exactly `text`. */
+function exactly(text) {
+  return new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+}
+
 /**
- * A league organized by Anna where Bruno, Carla and Dario joined as constructors; each saves two decks
- * (demo lists, in DECKS order) and their GP 1 lists. GP 1 lists are revealed one hour later (clock not moved).
- * `noDeck` keys (e.g. 'Dario2') are not created, `noList` keys get no GP 1 list.
+ * A league organized by Anna where Bruno, Carla and Dario joined as constructors and `pilots` (names) as pilots
+ * only; each constructor saves two decks (demo lists, in DECKS order) and their GP 1 lists. GP 1 lists are
+ * revealed one hour later (clock not moved). `noDeck` keys (e.g. 'Dario2') are not created, `noList` keys get no
+ * GP 1 list.
  */
-async function buildLeague(env, { lists = true, reveal = true, noDeck = [], noList = [] } = {}) {
+async function buildLeague(env, { lists = true, reveal = true, noDeck = [], noList = [], pilots = [] } = {}) {
   const { api } = env;
   env.as('Anna');
   const lid = await api.createLeague({ name: 'Lega di prova', displayName: 'Anna' });
@@ -124,6 +166,10 @@ async function buildLeague(env, { lists = true, reveal = true, noDeck = [], noLi
   for (const name of ['Bruno', 'Carla', 'Dario']) {
     env.as(name);
     await api.joinLeague(lid, code, { displayName: name });
+  }
+  for (const name of pilots) {
+    env.as(name);
+    await api.joinLeague(lid, code, { displayName: name, isConstructor: false });
   }
   const deckIds = {};
   for (const [i, name] of NAMES.entries()) {
@@ -142,30 +188,73 @@ async function buildLeague(env, { lists = true, reveal = true, noDeck = [], noLi
   }
   env.as('Anna');
   if (reveal) await api.setGpSchedule(lid, 1, { revealAt: env.clock.t + HOUR });
-  return { lid, code, deckIds, deck: (key) => deckIds[key] };
+  const keyOf = (deckId) => Object.keys(deckIds).find((k) => deckIds[k] === deckId);
+  return {
+    lid,
+    code,
+    deckIds,
+    deck: (key) => deckIds[key],
+    names: [...NAMES, ...pilots],
+    /** The demo deck (DECKS entry) of a deck id. */
+    demoDeck: (deckId) => {
+      const key = keyOf(deckId);
+      return DECKS[NAMES.indexOf(key.slice(0, -1)) * 2 + Number(key.slice(-1)) - 1];
+    },
+  };
 }
 
-/** Score where `winner` wins (2-0, or 2-1 when close) in p1/p2 orientation. */
-function scoreFor(match, winner, close = false) {
-  return winner === match.p1 ? { g1: 2, g2: close ? 1 : 0 } : { g1: close ? 1 : 0, g2: 2 };
-}
+/** Deck keys in rotation order: the first deck of every constructor, then the second ones. */
+const DECK_KEYS = [1, 2].flatMap((slot) => NAMES.map((name) => `${name}${slot}`));
 
-/** Organizer opens the draft with `order` (names), every pilot picks (deck keys like 'Carla1'), race starts. */
-async function draftAndRace(env, league, n, order, picks) {
+/** Picks of GP n for `names`: pilot i drives deck key i + n - 1, so nobody drives a deck twice in 4 GPs. */
+const rotation = (names, n) =>
+  Object.fromEntries(names.map((name, i) => [name, DECK_KEYS[(i + n - 1) % DECK_KEYS.length]]));
+
+/** The draft of GP n in the order of `picks` (name → deck key): Anna opens it (manual order), every pilot picks. */
+async function draftGp(env, league, n, picks = rotation(league.names, n)) {
   env.as('Anna');
+  const order = Object.keys(picks);
   await env.api.startDraft(league.lid, n, { order: order.map(env.uid), method: 'manual' });
   for (const name of order) {
     env.as(name);
     await env.api.makePick(league.lid, n, league.deck(picks[name]));
   }
   env.as('Anna');
-  return env.api.startRace(league.lid, n);
 }
 
-/** Every match: the pilot earlier in `ranking` wins (2-0 / 2-1 alternately); both players report it. */
+/** buildLeague, then GP 1 drafted (rotation) and its race started: `matches` and `bye` of round 1. */
+async function raceGp1(env, options) {
+  const league = await buildLeague(env, options);
+  await draftGp(env, league, 1);
+  const first = await env.api.startRace(league.lid, 1);
+  return { ...league, matches: first.matches, bye: first.bye };
+}
+
+/** Owner of a deck id `${ownerId}_${slot}`. */
+const ownerOf = (deckId) => deckId.slice(0, deckId.lastIndexOf('_'));
+
+/** Score where `winner` wins (2-0, or 2-1 when close) in p1/p2 orientation. */
+function scoreFor(match, winner, close = false) {
+  return winner === match.p1 ? { g1: 2, g2: close ? 1 : 0 } : { g1: close ? 1 : 0, g2: 2 };
+}
+
+/** The stored matches of GP n, by round and table. */
+async function matchesOf(env, lid, n) {
+  const all = await env.db.getCollection(`leagues/${lid}/matches`);
+  return all
+    .filter((m) => m.gp === n)
+    .sort((a, b) => a.round - b.round || (a.table < b.table ? -1 : a.table > b.table ? 1 : 0));
+}
+
+/**
+ * Every match of `matches` without a final result yet (no forfeit, not confirmed): the pilot earlier in `ranking`
+ * (names) wins, 2-0 and 2-1 alternately; both players report it.
+ */
 async function playByRanking(env, league, matches, ranking) {
   const position = new Map(ranking.map((name, i) => [env.uid(name), i]));
   for (const [i, match] of matches.entries()) {
+    const stored = await env.db.getDoc(`leagues/${league.lid}/matches/${match.id}`);
+    if (stored.forfeit || stored.status === 'confirmed') continue;
     const winner = position.get(match.p1) < position.get(match.p2) ? match.p1 : match.p2;
     const score = scoreFor(match, winner, i % 2 === 1);
     for (const pid of [match.p1, match.p2]) {
@@ -176,13 +265,52 @@ async function playByRanking(env, league, matches, ranking) {
   env.as('Anna');
 }
 
-/** GP 1 played and completed: order Anna, Bruno, Carla, Dario; ranking Carla, Anna, Dario, Bruno. */
-async function playGp1(env, league) {
-  env.tick(2 * HOUR);
-  const matches = await draftAndRace(env, league, 1, NAMES, { Anna: 'Bruno1', Bruno: 'Carla1', Carla: 'Dario1', Dario: 'Anna1' });
-  await playByRanking(env, league, matches, ['Carla', 'Anna', 'Dario', 'Bruno']);
-  env.as('Anna');
-  return env.api.completeGp(league.lid, 1);
+/** GP n drafted (`picks`, default rotation), raced round by round with results by `ranking` (names), completed. */
+async function playGp(env, league, n, ranking, picks) {
+  await draftGp(env, league, n, picks);
+  let round = await env.api.startRace(league.lid, n);
+  const total = (await env.api.getLeague(league.lid)).settings.roundsPerGp;
+  for (;;) {
+    await playByRanking(env, league, round.matches, ranking);
+    if (round.round >= total) break;
+    round = await env.api.pairNextRound(league.lid, n);
+  }
+  return env.api.completeGp(league.lid, n);
+}
+
+/** Match points of `pid` in a match with its final result, computed here from g1/g2 and the forfeit. */
+function refPoints(match, pid) {
+  const absent = Array.isArray(match.forfeit) ? match.forfeit : [];
+  if (absent.length > 0) return absent.includes(pid) ? 0 : 3;
+  const mine = pid === match.p1 ? match.g1 : match.g2;
+  const theirs = pid === match.p1 ? match.g2 : match.g1;
+  if (mine === 2) return theirs === 0 ? 3 : 2;
+  return mine === 1 ? 1 : 0;
+}
+
+/**
+ * Drivers' and constructors' points of the given matches (results final) and of the byes of `gps` (a 2-0 win for
+ * the pilot and the deck), computed here.
+ */
+function refTotals(matches, gps = []) {
+  const drivers = {};
+  const constructors = {};
+  const add = (map, key, points) => {
+    map[key] = (map[key] || 0) + points;
+  };
+  for (const m of matches) {
+    add(drivers, m.p1, refPoints(m, m.p1));
+    add(drivers, m.p2, refPoints(m, m.p2));
+    add(constructors, ownerOf(m.d1), refPoints(m, m.p1));
+    add(constructors, ownerOf(m.d2), refPoints(m, m.p2));
+  }
+  for (const gp of gps) {
+    for (const pid of Object.values(gp.byes || {})) {
+      add(drivers, pid, 3);
+      add(constructors, ownerOf(gp.deckByPilot[pid]), 3);
+    }
+  }
+  return { drivers, constructors };
 }
 
 /** Season standings from the current database. */
@@ -193,7 +321,7 @@ async function seasonOf(env, lid) {
     env.db.getCollection(`leagues/${lid}/decks`),
     env.db.getCollection(`leagues/${lid}/gps`),
   ]);
-  return computeSeason({ settings: league.settings, participants, decks, gps });
+  return computeSeasonStandings({ settings: league.settings, participants, decks, gps });
 }
 
 const pointsOf = (season, uid) => season.drivers.find((d) => d.pid === uid).points;
@@ -275,9 +403,20 @@ test('createApi requires db and auth', () => {
   assert.throws(() => createApi({ db: {}, auth: {} }), /auth/);
 });
 
+test('the API has the draft and race methods and no calendar or tiebreak methods', () => {
+  const env = setup();
+  const methods = ['proposeDraftOrder', 'startDraft', 'makePick', 'undoLastPick', 'startRace', 'pairNextRound'];
+  for (const name of [...methods, 'setForfeit', 'markAbsent', 'markPresent']) {
+    assert.equal(typeof env.api[name], 'function', name);
+  }
+  for (const name of ['getCalendar', 'previewCalendar', 'generateCalendar', 'deleteCalendar', 'setTiebreak']) {
+    assert.equal(env.api[name], undefined, name);
+  }
+});
+
 // ------------------------------------------------------------------------------------------------ leagues
 
-test('createLeague writes the league, invite, GP 1, organizer and user documents', async () => {
+test('createLeague writes the league (settings with match points), invite, GP 1, organizer and user documents', async () => {
   const env = setup();
   await rejectsWith(() => env.api.createLeague({ name: 'Senza utente' }), 'unauthenticated', /accedere/);
   const anna = env.as('Anna');
@@ -285,7 +424,7 @@ test('createLeague writes the league, invite, GP 1, organizer and user documents
   await rejectsWith(() => env.api.createLeague({ name: 'x'.repeat(61) }), 'invalid-argument', /da 3 a 60/);
   const lid = await env.api.createLeague({
     name: '  Lega   del   giovedì ',
-    settings: { gpCount: '5', maxChanges: 3, bogus: true },
+    settings: { gpCount: '5', maxChanges: 3, bogus: true, pointsByPilots: { '4': [9, 5, 2, 1] } },
     displayName: 'Anna la Rossa',
   });
   assert.match(lid, /^[A-Za-z0-9]{20}$/);
@@ -299,16 +438,12 @@ test('createLeague writes the league, invite, GP 1, organizer and user documents
     status: 'active',
     registrationOpen: true,
     currentGp: 1,
-    settings: { ...DEFAULT_SETTINGS, gpCount: 5, maxChanges: 3, sets: ['dsk', 'dft', 'eoe'],
-      pointsByPilots: { '3': [10, 6, 3], '4': [10, 6, 3, 1], '5': [10, 6, 3, 1, 0] } },
+    settings: { ...STORED_SETTINGS, gpCount: 5, maxChanges: 3 },
   });
+  assert.ok(!('pointsByPilots' in league.settings), 'no GP points tables in new leagues');
   const invite = await env.db.getDoc(`leagues/${lid}/private/invite`);
   assert.match(invite.code, /^[A-HJ-NP-Z2-9]{10}$/);
-  const gp1 = await env.db.getDoc(`leagues/${lid}/gps/1`);
-  assert.equal(gp1.status, 'development');
-  assert.equal(gp1.number, 1);
-  assert.deepEqual(gp1.picks, []);
-  assert.equal(gp1.revealAt, null);
+  assert.deepEqual(await env.db.getDoc(`leagues/${lid}/gps/1`), { id: '1', ...newGpDoc(1) });
   const me = await env.db.getDoc(`leagues/${lid}/participants/${anna.uid}`);
   assert.deepEqual(me, {
     id: anna.uid, uid: anna.uid, displayName: 'Anna la Rossa', isConstructor: true, active: true,
@@ -321,6 +456,11 @@ test('createLeague writes the league, invite, GP 1, organizer and user documents
   const lid2 = await env.api.createLeague({ name: 'Solo organizzazione', organizerPlays: false });
   assert.equal(await env.db.getDoc(`leagues/${lid2}/participants/${anna.uid}`), null);
   assert.deepEqual((await env.db.getDoc(`users/${anna.uid}`)).leagues, [lid, lid2]);
+  // Custom match points (normalized: 4 non-increasing integers, else the default).
+  const lid3 = await env.api.createLeague({ name: 'Punti diversi', settings: { matchPoints: '4-2-1-0' } });
+  assert.deepEqual((await env.db.getDoc(`leagues/${lid3}`)).settings.matchPoints, [4, 2, 1, 0]);
+  const lid4 = await env.api.createLeague({ name: 'Punti sbagliati', settings: { matchPoints: [1, 2, 3, 4] } });
+  assert.deepEqual((await env.db.getDoc(`leagues/${lid4}`)).settings, STORED_SETTINGS);
   // No stored document carries an `id` field: ids come from the paths.
   for (const [path, data] of Object.entries(rawDb(env))) assert.ok(!('id' in data), `${path} stores an id`);
 });
@@ -346,16 +486,17 @@ test('listMyLeagues: newest first, roles, deleted leagues skipped', async () => 
   assert.deepEqual((await env.api.listMyLeagues()).map((l) => l.id), [league.lid]);
 });
 
-test('getLeague returns null for a missing league and normalized settings otherwise', async () => {
+test('getLeague returns null for a missing league and normalized settings otherwise (old leagues too)', async () => {
   const env = setup();
   env.as('Anna');
   assert.equal(await env.api.getLeague('nope'), null);
   await rejectsWith(() => env.api.getLeague('a/b'), 'invalid-argument');
   const lid = await env.api.createLeague({ name: 'Lega' });
-  await env.db.updateDoc(`leagues/${lid}`, { settings: { gpCount: 3 } });
+  await env.db.updateDoc(`leagues/${lid}`, { settings: { gpCount: 3, pointsByPilots: { '4': [10, 6, 3, 1] } } });
   const league = await env.api.getLeague(lid);
   assert.equal(league.settings.gpCount, 3);
   assert.equal(league.settings.maxChanges, 5);
+  assert.deepEqual(league.settings.matchPoints, [3, 2, 1, 0], 'settings without match points get the default');
 });
 
 test('invite codes: organizers only, regenerating invalidates the old link', async () => {
@@ -430,19 +571,27 @@ test('joinLeague: wrong code, closed registration, double join, join phases', as
   assert.equal(dario.isConstructor, false);
 });
 
-test('updateLeague: fields, settings lock after the GP 1 reveal, adminUids owner only', async () => {
+test('updateLeague: fields, partial settings in the new shape, settings lock after the GP 1 reveal, adminUids owner only', async () => {
   const env = setup();
   const league = await buildLeague(env, { lists: false, reveal: false });
   const { lid } = league;
   await rejectsWith(() => env.api.updateLeague(lid, { ownerUid: 'x' }), 'invalid-argument', /ownerUid/);
   await rejectsWith(() => env.api.updateLeague(lid, { registrationOpen: 'no' }), 'invalid-argument');
   await rejectsWith(() => env.api.updateLeague(lid, null), 'invalid-argument');
-  await env.api.updateLeague(lid, { name: '  Nuovo nome ', settings: { gpCount: 3 }, registrationOpen: false });
+  await rejectsWith(() => env.api.updateLeague(lid, { settings: 'tutto' }), 'invalid-argument', /Impostazioni/);
+  await env.api.updateLeague(lid, {
+    name: '  Nuovo nome ',
+    settings: { gpCount: 3, matchPoints: [5, 3, 1, 0] },
+    registrationOpen: false,
+  });
   let doc = await env.db.getDoc(`leagues/${lid}`);
   assert.equal(doc.name, 'Nuovo nome');
-  assert.equal(doc.settings.gpCount, 3);
-  assert.equal(doc.settings.minMain, 60);
+  assert.deepEqual(doc.settings, { ...STORED_SETTINGS, gpCount: 3, matchPoints: [5, 3, 1, 0] });
   assert.equal(doc.registrationOpen, false);
+  // A partial settings patch keeps the other values; an obsolete points table is dropped.
+  await env.api.updateLeague(lid, { settings: { maxChanges: '2', pointsByPilots: { '4': [9, 5, 2, 1] } } });
+  doc = await env.db.getDoc(`leagues/${lid}`);
+  assert.deepEqual(doc.settings, { ...STORED_SETTINGS, gpCount: 3, maxChanges: 2, matchPoints: [5, 3, 1, 0] });
 
   // Co-organizer: owner only, the owner must stay.
   const bruno = env.uid('Bruno');
@@ -510,12 +659,17 @@ test('participants: managed participants, self rename, organizer changes and rol
   await rejectsWith(
     () => env.api.updateParticipant(lid, env.uid('Dario'), { isConstructor: true }),
     'failed-precondition',
-    /ruolo/
+    /non può più diventare costruttore/
   );
   await env.api.updateParticipant(lid, env.uid('Dario'), { active: true, isConstructor: false, joinedGp: 2 });
   dario = await env.db.getDoc(`leagues/${lid}/participants/${env.uid('Dario')}`);
   assert.equal(dario.active, true);
   assert.equal(dario.joinedGp, 2);
+  // After the reveal a constructor can still become pilot-only (for example one who never created their decks),
+  // but not go back.
+  await env.api.updateParticipant(lid, marco, { isConstructor: false });
+  assert.equal((await env.db.getDoc(`leagues/${lid}/participants/${marco}`)).isConstructor, false);
+  await rejectsWith(() => env.api.updateParticipant(lid, marco, { isConstructor: true }), 'failed-precondition', /costruttore/);
   // After the reveal a managed participant can only be a pilot.
   await rejectsWith(
     () => env.api.addManagedParticipant(lid, { displayName: 'Lia', isConstructor: true, joinedGp: 1 }),
@@ -589,7 +743,7 @@ test('saveDeckMeta: owner or organizer, name length and uniqueness, frozen after
   await rejectsWith(() => env.api.setDeckActive(lid, deckId, true), 'permission-denied');
 });
 
-test('setDeckActive: the deck of a «Solo pilota» cannot go back in the draft until they build again', async () => {
+test('setDeckActive: the deck of a «Solo pilota» cannot go back in the race until they build again', async () => {
   const env = setup();
   const league = await buildLeague(env, { lists: true, reveal: false });
   const { lid } = league;
@@ -716,7 +870,7 @@ test('saveDecklist: illegal or unreadable lists are rejected for players and acc
   await rejectsWith(() => env.api.saveDecklist(lid, { deckId, text: '0 Island\n// commento' }), 'invalid-argument', /vuota/);
 });
 
-test('saveDecklist: submission window (reveal for players, draft for everyone)', async () => {
+test('saveDecklist: submission window (reveal for players, draft start for everyone)', async () => {
   const env = setup();
   const league = await buildLeague(env, { lists: true, reveal: true });
   const { lid } = league;
@@ -730,7 +884,7 @@ test('saveDecklist: submission window (reveal for players, draft for everyone)',
   env.as('Anna');
   const fixed = await env.api.saveDecklist(lid, { deckId: league.deck('Bruno1'), text: DECKS[3].text });
   assert.equal(fixed.changes, null, 'still the first version of GP 1');
-  await env.api.startDraft(lid, 1, { order: NAMES.map(env.uid), method: 'manual' });
+  await env.api.startDraft(lid, 1);
   await rejectsWith(
     () => env.api.saveDecklist(lid, { deckId: league.deck('Bruno1'), text: DECKS[2].text }),
     'failed-precondition',
@@ -823,9 +977,9 @@ test('saveDecklist: the Moxfield link is stored with the list version and hidden
   assert.equal((await env.api.getDecklist(lid, deckId, 1)).moxfieldUrl, '');
 });
 
-test('late decks: after the GP 1 reveal only an organizer creates a deck or delivers one without earlier lists', async () => {
+test('late decks: after the GP 1 reveal only an organizer creates a deck', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true, noDeck: ['Dario2'], noList: ['Carla2'] });
+  const league = await buildLeague(env, { lists: true, reveal: true, noDeck: ['Dario2'] });
   const { lid } = league;
   env.tick(2 * HOUR); // the GP 1 lists are public
   env.as('Dario');
@@ -839,52 +993,188 @@ test('late decks: after the GP 1 reveal only an organizer creates a deck or deli
   assert.equal(await env.api.saveDeckMeta(lid, { ownerId: env.uid('Dario'), slot: 1, name: DECKS[6].name }), league.deck('Dario1'));
   env.as('Anna');
   assert.equal(await env.api.saveDeckMeta(lid, { ownerId: env.uid('Dario'), slot: 2, name: 'Ritardatario' }), league.deck('Dario2'));
+});
 
-  await playGp1(env, league); // Carla2 and Dario2 have no GP 1 list
+test('late lists: from GP 2 on, a deck without a list of an earlier GP gets one only from an organizer', async () => {
+  const env = setup();
+  const league = await buildLeague(env, { lists: false, reveal: false });
+  const { lid } = league;
+  const anna = env.uid('Anna');
+  // GP 1 lists only for the first deck of every constructor: the decks drafted in GP 1.
+  const gp1Decks = NAMES.map((name) => league.deck(`${name}1`));
+  for (const deckId of gp1Decks) {
+    env.as(env.nameOf(ownerOf(deckId)));
+    await env.api.saveDecklist(lid, { deckId, text: league.demoDeck(deckId).text });
+  }
+  await playGp(env, league, 1, NAMES);
   assert.equal((await env.api.getLeague(lid)).currentGp, 2);
+
   const lockMessage =
     /^Questo mazzo non ha liste dei GP precedenti: dopo la pubblicazione delle liste del GP 1 solo un organizzatore può consegnare un mazzo nuovo\.$/;
-  env.as('Carla');
-  await rejectsWith(() => env.api.saveDecklist(lid, { deckId: league.deck('Carla2'), text: DECKS[5].text }), 'failed-precondition', lockMessage);
-  env.as('Dario');
-  await rejectsWith(() => env.api.saveDecklist(lid, { deckId: league.deck('Dario2'), text: DECKS[7].text }), 'failed-precondition', lockMessage);
-  assert.deepEqual((await env.db.getDoc(`leagues/${lid}/decks/${league.deck('Carla2')}`)).submissions, {}, 'nothing written');
+  const allDecks = Object.values(league.deckIds);
+  const late = allDecks.find((id) => !gp1Decks.includes(id) && ownerOf(id) !== anna);
+  const raced = allDecks.find((id) => gp1Decks.includes(id) && ownerOf(id) !== anna);
+  env.as(env.nameOf(ownerOf(late)));
+  await rejectsWith(() => env.api.saveDecklist(lid, { deckId: late, text: league.demoDeck(late).text }), 'failed-precondition', lockMessage);
+  assert.deepEqual((await env.db.getDoc(`leagues/${lid}/decks/${late}`)).submissions, {}, 'nothing written');
 
   // A deck with its GP 1 list develops as usual, with a link of its own for the new version.
-  env.as('Carla');
+  env.as(env.nameOf(ownerOf(raced)));
   const update = await env.api.saveDecklist(lid, {
-    deckId: league.deck('Carla1'),
-    text: withChanges(DECKS[4], 2),
-    moxfieldUrl: 'https://moxfield.com/decks/carla-gp2',
+    deckId: raced,
+    text: withChanges(league.demoDeck(raced), 2),
+    moxfieldUrl: 'https://moxfield.com/decks/gp2',
   });
   assert.equal(update.gp, 2);
   assert.equal(update.changes, 2);
-  assert.equal((await env.api.getDecklist(lid, league.deck('Carla1'), 1)).moxfieldUrl, '');
-  assert.equal((await env.api.getDecklist(lid, league.deck('Carla1'), 2)).moxfieldUrl, 'https://moxfield.com/decks/carla-gp2');
-  env.as('Bruno');
-  assert.deepEqual(await env.api.getDecklist(lid, league.deck('Carla1'), 2), { hidden: true });
+  assert.equal((await env.api.getDecklist(lid, raced, 1)).moxfieldUrl, '');
+  assert.equal((await env.api.getDecklist(lid, raced, 2)).moxfieldUrl, 'https://moxfield.com/decks/gp2');
+  env.as(NAMES.find((name) => name !== 'Anna' && env.uid(name) !== ownerOf(raced)));
+  assert.deepEqual(await env.api.getDecklist(lid, raced, 2), { hidden: true });
 
   // Organizers may force a late deck in: its first version, changes not counted.
   env.as('Anna');
-  const forced = await env.api.saveDecklist(lid, { deckId: league.deck('Carla2'), text: DECKS[5].text });
+  const forced = await env.api.saveDecklist(lid, { deckId: late, text: league.demoDeck(late).text });
   assert.equal(forced.gp, 2);
   assert.equal(forced.changes, null);
-  assert.equal((await env.api.saveDecklist(lid, { deckId: league.deck('Dario2'), text: DECKS[7].text })).changes, null);
   // The owner still cannot change it in GP 2: there is no earlier list to count the changes against.
-  env.as('Carla');
+  env.as(env.nameOf(ownerOf(late)));
   await rejectsWith(
-    () => env.api.saveDecklist(lid, { deckId: league.deck('Carla2'), text: withChanges(DECKS[5], 1) }),
+    () => env.api.saveDecklist(lid, { deckId: late, text: withChanges(league.demoDeck(late), 1) }),
     'failed-precondition',
     lockMessage
   );
-  assert.deepEqual(Object.keys((await env.db.getDoc(`leagues/${lid}/decks/${league.deck('Carla2')}`)).submissions), ['2']);
+  assert.deepEqual(Object.keys((await env.db.getDoc(`leagues/${lid}/decks/${late}`)).submissions), ['2']);
+});
+
+test('getDecklist: only well-formed entries reach the pages; a list tampered with others fails its fingerprint check', async () => {
+  const env = setup();
+  const league = await buildLeague(env, { lists: true, reveal: true });
+  const { lid } = league;
+  const bruno1 = league.deck('Bruno1');
+  const bruno2 = league.deck('Bruno2');
+  const real = league.demoDeck(bruno1);
+  // Bruno rewrites his GP 1 lists from the browser console, around the app: the rules check only that main and
+  // side are lists. None of these values is a card entry ({ name: non-blank string, qty: positive integer }).
+  // These have no positive quantity, so they do not count in canonicalText: the receipt of the app still holds.
+  const inert = [null, 'Plains', 7, true, {}, { name: 'Island' }, { name: 'Island', qty: 0 }, { name: 'Island', qty: -2 },
+    { name: 'Island', qty: 'x' }];
+  // These count in canonicalText, so Bruno also replaces the receipt with the fingerprint of the stored entries.
+  const counted = [{ qty: 3 }, { name: 7, qty: 1 }, { name: '  ', qty: 1 }, { name: 'Island', qty: '2' },
+    { name: 'Island', qty: 2.5 }, { name: 'Island', qty: 2 ** 53 }];
+  async function tamper(deckId, extraMain, extraSide, newReceipt) {
+    const path = `leagues/${lid}/decklists/${deckId}_1`;
+    const { id, ...saved } = await env.db.getDoc(path);
+    const list = { ...saved, main: [...extraMain, ...saved.main], side: [...saved.side, ...extraSide] };
+    if (newReceipt) {
+      list.fingerprint = await fingerprintDecklist(list, list.salt);
+      await env.db.updateDoc(`leagues/${lid}/decks/${deckId}`, { 'submissions.1.fingerprint': list.fingerprint });
+    }
+    await env.db.setDoc(path, list);
+    return list;
+  }
+  const tampered = await tamper(bruno1, [...inert, ...counted], [{ name: 'Swamp', qty: 1.5 }, null], true);
+  await tamper(bruno2, inert, [null], false);
+  // What the deck page checks (decks.js, VisibleVersion): the fingerprint recomputed from the list it shows, with
+  // the list's salt, against the public receipt.
+  const verifies = async (deckId, list) =>
+    (await fingerprintDecklist({ main: list.main, side: list.side }, list.salt)) ===
+    (await env.db.getDoc(`leagues/${lid}/decks/${deckId}`)).submissions['1'].fingerprint;
+  assert.ok(await verifies(bruno1, tampered), 'the stored entries match the new receipt');
+
+  // The owner (before the reveal) and everybody else (after it) get the real entries only, the rest as stored.
+  env.as('Bruno');
+  for (const deckId of [bruno1, bruno2]) {
+    const own = await env.api.getDecklist(lid, deckId, 1);
+    assert.deepEqual([own.main, own.side], [league.demoDeck(deckId).main, league.demoDeck(deckId).side]);
+  }
+  env.tick(2 * HOUR);
+  env.as('Carla');
+  const shown = await env.api.getDecklist(lid, bruno1, 1);
+  assert.deepEqual([shown.main, shown.side], [real.main, real.side]);
+  assert.deepEqual({ ...shown, main: null, side: null }, { ...tampered, id: `${bruno1}_1`, main: null, side: null });
+  assert.equal(await verifies(bruno1, shown), false, 'the deck page shows «non coincide»');
+  assert.deepEqual((await env.api.getEffectiveDecklist(lid, bruno1, 2)).list.main, real.main);
+  // Values that never counted leave the list as the app fingerprinted it.
+  assert.ok(await verifies(bruno2, await env.api.getDecklist(lid, bruno2, 1)));
+
+  // GP 2: Bruno's changes are counted against the real entries of his GP 1 version.
+  await playGp(env, league, 1, NAMES);
+  env.as('Bruno');
+  const same = await env.api.saveDecklist(lid, { deckId: bruno1, text: real.text });
+  assert.equal(same.gp, 2);
+  assert.equal(same.changes, 0);
+  assert.deepEqual([same.diff.added, same.diff.removed], [[], []]);
+  assert.equal((await env.api.saveDecklist(lid, { deckId: bruno1, text: withChanges(real, 3) })).changes, 3);
+});
+
+test('saveDecklist: the decks of a withdrawn constructor keep their last list, which only an organizer can change', async () => {
+  const withdrawn = exactly(
+    'Hai lasciato il campionato: i tuoi mazzi restano nel draft con l’ultima lista consegnata. Può cambiarla solo un organizzatore.'
+  );
+  const env = setup();
+  const league = await buildLeague(env, { lists: true, reveal: true });
+  const { lid } = league;
+  await playGp(env, league, 1, NAMES);
+  const [anna1, bruno1, bruno2, carla1] = ['Anna1', 'Bruno1', 'Bruno2', 'Carla1'].map(league.deck);
+  const deckOf = (deckId) => env.db.getDoc(`leagues/${lid}/decks/${deckId}`);
+  // GP 2 is in development: Bruno leaves the championship.
+  env.as('Anna');
+  await env.api.updateParticipant(lid, env.uid('Bruno'), { active: false });
+  env.as('Bruno');
+  for (const deckId of [bruno1, bruno2]) {
+    await rejectsWith(
+      () => env.api.saveDecklist(lid, { deckId, text: withChanges(league.demoDeck(deckId), 1) }),
+      'failed-precondition',
+      withdrawn
+    );
+    assert.deepEqual(Object.keys((await deckOf(deckId)).submissions), ['1'], 'nothing written');
+  }
+  // The others develop as usual.
+  env.as('Carla');
+  assert.equal((await env.api.saveDecklist(lid, { deckId: carla1, text: withChanges(league.demoDeck(carla1), 2) })).changes, 2);
+  // An organizer can still change his list, and deliver her own while withdrawn herself.
+  env.as('Anna');
+  const forced = await env.api.saveDecklist(lid, { deckId: bruno1, text: withChanges(league.demoDeck(bruno1), 1) });
+  assert.equal(forced.gp, 2);
+  assert.equal(forced.changes, 1);
+  assert.equal((await deckOf(bruno1)).submissions['2'].by, env.uid('Anna'));
+  await env.api.updateParticipant(lid, env.uid('Anna'), { active: false });
+  assert.equal((await env.api.saveDecklist(lid, { deckId: anna1, text: withChanges(league.demoDeck(anna1), 1) })).changes, 1);
+  // Back in the championship, Bruno delivers again.
+  await env.api.updateParticipant(lid, env.uid('Bruno'), { active: true });
+  env.as('Bruno');
+  assert.equal((await env.api.saveDecklist(lid, { deckId: bruno2, text: withChanges(league.demoDeck(bruno2), 1) })).changes, 1);
+
+  // Before GP 1 too: a withdrawn constructor does not deliver lists, an organizer does.
+  const early = setup();
+  const earlyLeague = await buildLeague(early, { lists: false, reveal: false });
+  early.as('Anna');
+  await early.api.updateParticipant(earlyLeague.lid, early.uid('Dario'), { active: false });
+  early.as('Dario');
+  const dario1 = earlyLeague.deck('Dario1');
+  await rejectsWith(
+    () => early.api.saveDecklist(earlyLeague.lid, { deckId: dario1, text: DECKS[6].text }),
+    'failed-precondition',
+    withdrawn
+  );
+  early.as('Anna');
+  assert.equal((await early.api.saveDecklist(earlyLeague.lid, { deckId: dario1, text: DECKS[6].text })).gp, 1);
+  // An owner without a participant document is not in the league any more.
+  await early.db.deleteDoc(`leagues/${earlyLeague.lid}/participants/${early.uid('Carla')}`);
+  early.as('Carla');
+  await rejectsWith(
+    () => early.api.saveDecklist(earlyLeague.lid, { deckId: earlyLeague.deck('Carla1'), text: DECKS[4].text }),
+    'not-found',
+    /^Costruttore non trovato\.$/
+  );
 });
 
 // ------------------------------------------------------------------------------------------------ draft
 
-test('startDraft: validations, dice order for GP 1, reveal time', async () => {
+test('startDraft: validations, dice order for GP 1, decks in the draft, reveal time, restart', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true });
+  const league = await buildLeague(env, { lists: true, reveal: true, noList: ['Dario2'] });
   const { lid } = league;
   const pids = NAMES.map(env.uid);
   env.as('Bruno');
@@ -894,26 +1184,28 @@ test('startDraft: validations, dice order for GP 1, reveal time', async () => {
   await rejectsWith(() => env.api.startDraft(lid, 5, { order: pids }), 'invalid-argument', /4 GP/);
   await rejectsWith(() => env.api.startDraft(lid, 1, { order: [pids[0]] }), 'failed-precondition', /almeno 2 piloti/);
   await rejectsWith(() => env.api.startDraft(lid, 1, { order: [pids[0], pids[0]] }), 'invalid-argument', /due volte/);
-  await rejectsWith(() => env.api.startDraft(lid, 1, { order: [pids[0], 'stranger'] }), 'invalid-argument', /^Non può correre il GP 1: stranger\.$/);
   await rejectsWith(
-    () => env.api.startDraft(lid, 1, { order: [pids[0], 'stranger', 'other'] }),
+    () => env.api.startDraft(lid, 1, { order: [pids[0], 'stranger'] }),
     'invalid-argument',
-    /^Non possono correre il GP 1: stranger e other\.$/
+    /^Non può correre il GP 1: stranger\.$/
   );
   await rejectsWith(() => env.api.startDraft(lid, 1, { order: pids, method: 'coin' }), 'invalid-argument', /Metodo/);
   await rejectsWith(() => env.api.startDraft(lid, 1, { order: pids, dice: { [pids[0]]: [21] } }), 'invalid-argument', /dado/);
-  await rejectsWith(() => env.api.startDraft(lid, 1, { order: pids, dice: { stranger: [3] } }), 'invalid-argument', /dado/);
-  // A withdrawn pilot is not eligible; withdrawn decks or decks without a list are not draftable.
+  // A withdrawn pilot cannot race; withdrawn decks and decks without a list are not in the draft.
   await env.api.updateParticipant(lid, pids[3], { active: false });
   await rejectsWith(() => env.api.startDraft(lid, 1, { order: pids }), 'invalid-argument', /Dario/);
   await env.api.updateParticipant(lid, pids[3], { active: true });
-  for (const key of ['Anna1', 'Anna2', 'Bruno1', 'Bruno2', 'Carla1']) await env.api.setDeckActive(lid, league.deck(key), false);
-  await rejectsWith(() => env.api.startDraft(lid, 1, { order: pids }), 'failed-precondition', /Mazzi insufficienti: 3/);
-  for (const key of ['Anna1', 'Anna2', 'Bruno1', 'Bruno2', 'Carla1']) await env.api.setDeckActive(lid, league.deck(key), true);
-  // Nothing written so far.
-  assert.equal((await env.db.getDoc(`leagues/${lid}/gps/1`)).status, 'development');
+  const out = ['Anna1', 'Anna2', 'Bruno1', 'Bruno2'];
+  for (const key of out) await env.api.setDeckActive(lid, league.deck(key), false);
+  await rejectsWith(
+    () => env.api.startDraft(lid, 1, { order: pids }),
+    'failed-precondition',
+    exactly('Mazzi insufficienti: 3 con la lista per il GP 1, ne servono almeno 4 (uno per pilota).')
+  );
+  for (const key of out) await env.api.setDeckActive(lid, league.deck(key), true);
+  assert.equal((await env.db.getDoc(`leagues/${lid}/gps/1`)).status, 'development', 'nothing written so far');
 
-  // GP 1: dice order from the logic helper; the reveal is moved to now (it was in the future).
+  // GP 1: the dice order; the reveal moves to now (it was one hour ahead).
   const dice = rollDiceOrder(pids, seeded(99));
   env.tick(10 * MINUTE);
   const started = await env.api.startDraft(lid, 1, { order: dice.order, dice: dice.dice, method: 'dice' });
@@ -923,16 +1215,17 @@ test('startDraft: validations, dice order for GP 1, reveal time', async () => {
   assert.deepEqual(gp.draftOrder, dice.order);
   assert.deepEqual(gp.dice, dice.dice);
   assert.equal(gp.orderMethod, 'dice');
-  assert.deepEqual(gp.picks, []);
-  assert.deepEqual(gp.pickedDeckIds, []);
+  const inDraft = Object.values(league.deckIds).filter((id) => id !== league.deck('Dario2'));
+  assert.deepEqual(gp.draftDecks, inDraft.sort(), 'the decks with a GP 1 list, sorted');
+  assert.deepEqual(gp.driven, Object.fromEntries(pids.map((pid) => [pid, []])));
+  assert.deepEqual([gp.picks, gp.pickedDeckIds], [[], []]);
   assert.equal(gp.revealAt, START + 10 * MINUTE);
-  // Lists are public as soon as the draft starts.
   env.as('Carla');
-  assert.equal((await env.api.getDecklist(lid, league.deck('Bruno1'), 1)).deckId, league.deck('Bruno1'));
+  assert.equal((await env.api.getDecklist(lid, league.deck('Bruno1'), 1)).deckId, league.deck('Bruno1'), 'lists public');
   env.as('Anna');
   await rejectsWith(() => env.api.setGpSchedule(lid, 1, { revealAt: START + 5 * HOUR }), 'failed-precondition');
 
-  // Restart before any pick: allowed; a past reveal is kept. Without an order the API rolls the dice itself.
+  // Restart before any pick: allowed, a past reveal is kept. Without an order the API rolls the dice itself.
   env.tick(MINUTE);
   const auto = await env.api.startDraft(lid, 1);
   assert.equal(auto.method, 'dice');
@@ -944,32 +1237,29 @@ test('startDraft: validations, dice order for GP 1, reveal time', async () => {
   const proposal = await env.api.proposeDraftOrder(lid, 1);
   assert.equal(proposal.method, 'dice');
   assert.equal(proposal.order.length, 4);
-  assert.equal((await env.db.getDoc(`leagues/${lid}/gps/1`)).draftOrder.join(), auto.order.join(), 'propose writes nothing');
-
+  assert.deepEqual((await env.db.getDoc(`leagues/${lid}/gps/1`)).draftOrder, auto.order, 'a proposal writes nothing');
   env.as(env.nameOf(auto.order[0]));
-  await env.api.makePick(lid, 1, league.deck('Dario2'));
+  await env.api.makePick(lid, 1, league.deck('Carla2'));
   env.as('Anna');
   await rejectsWith(() => env.api.startDraft(lid, 1, { order: pids }), 'failed-precondition', /annulla/);
 });
 
-test('picks: turn order, deck rules, organizer picks for the pilot on turn, undo, startRace', async () => {
+test('picks: turn order, deck rules, organizer picks for the pilot on turn, undo, race start', async () => {
   const env = setup();
   const league = await buildLeague(env, { lists: true, reveal: true });
   const { lid } = league;
   env.tick(2 * HOUR);
   env.as('Anna');
-  await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Anna1')), 'failed-precondition', /draft non è in corso/);
+  await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Anna1')), 'failed-precondition', /^Il draft non è in corso\.$/);
   await env.api.setDeckActive(lid, league.deck('Dario2'), false);
   await env.api.startDraft(lid, 1, { order: ['Carla', 'Anna', 'Dario', 'Bruno'].map(env.uid), method: 'manual' });
   await rejectsWith(() => env.api.startRace(lid, 1), 'failed-precondition', /draft non è concluso/);
-
-  env.as('Anna');
-  await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Bruno1')), 'failed-precondition', /Non è il tuo turno/);
+  await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Bruno1')), 'failed-precondition', /^Non è il tuo turno\.$/);
   env.as('Bruno');
   await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Bruno1'), { pid: env.uid('Carla') }), 'permission-denied');
   env.as('Carla');
   await rejectsWith(() => env.api.makePick(lid, 1, 'missing_9'), 'not-found');
-  await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Dario2')), 'failed-precondition', /ritirato/);
+  await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Dario2')), 'failed-precondition', /^Questo mazzo è stato ritirato\.$/);
   const pick = await env.api.makePick(lid, 1, league.deck('Carla1'));
   assert.deepEqual(pick, { pid: env.uid('Carla'), deckId: league.deck('Carla1'), at: START + 2 * HOUR, by: env.uid('Carla') });
 
@@ -978,7 +1268,7 @@ test('picks: turn order, deck rules, organizer picks for the pilot on turn, undo
   await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Carla1')), 'failed-precondition', /già stato scelto/);
   env.tick(MINUTE);
   await env.api.makePick(lid, 1, league.deck('Anna2'));
-  // Dario is on turn: the organizer picks for him (and only for the pilot on turn).
+  // Dario is on turn: the organizer picks for Dario (and only for the pilot on turn).
   await rejectsWith(
     () => env.api.makePick(lid, 1, league.deck('Bruno1'), { pid: env.uid('Bruno') }),
     'failed-precondition',
@@ -994,37 +1284,24 @@ test('picks: turn order, deck rules, organizer picks for the pilot on turn, undo
   await rejectsWith(() => env.api.undoLastPick(lid, 1), 'permission-denied');
   env.as('Anna');
   const shown = { count: 3, pid: env.uid('Dario'), deckId: league.deck('Bruno1') };
-  for (const stale of [
-    { ...shown, count: 2 },
-    { ...shown, pid: env.uid('Anna') },
-    { ...shown, deckId: league.deck('Anna2') },
-  ]) {
+  for (const stale of [{ ...shown, count: 2 }, { ...shown, pid: env.uid('Anna') }, { ...shown, deckId: league.deck('Anna2') }]) {
     await rejectsWith(
       () => env.api.undoLastPick(lid, 1, { expect: stale }),
       'failed-precondition',
       /^La scelta da annullare è cambiata: ricontrolla e riprova\.$/
     );
   }
-  for (const bad of ['3', { ...shown, count: 0 }, { ...shown, count: 2.5 }, { count: 3, pid: 7, deckId: shown.deckId }, { count: 3 }]) {
+  for (const bad of ['3', { ...shown, count: 0 }, { ...shown, count: 2.5 }, { count: 3, pid: 7, deckId: shown.deckId }]) {
     await rejectsWith(() => env.api.undoLastPick(lid, 1, { expect: bad }), 'invalid-argument');
   }
   assert.equal((await env.db.getDoc(`leagues/${lid}/gps/1`)).picks.length, 3, 'nothing undone');
-  const undone = await env.api.undoLastPick(lid, 1, { expect: shown });
-  assert.equal(undone.deckId, league.deck('Bruno1'));
+  assert.equal((await env.api.undoLastPick(lid, 1, { expect: shown })).deckId, league.deck('Bruno1'));
   gp = await env.db.getDoc(`leagues/${lid}/gps/1`);
-  assert.equal(gp.picks.length, 2);
   assert.deepEqual(gp.pickedDeckIds, ['Carla1', 'Anna2'].map(league.deck));
-  // The same dialog confirmed twice: the second time the shown pick is gone, nothing else is undone.
   await rejectsWith(() => env.api.undoLastPick(lid, 1, { expect: shown }), 'failed-precondition', /cambiata/);
-  // Without `expect` the last pick goes, whatever it is (the previous behaviour).
-  const plain = await env.api.undoLastPick(lid, 1, {});
-  assert.equal(plain.deckId, league.deck('Anna2'));
-  env.as('Anna');
+  // Without `expect` the last pick goes, whatever it is.
+  assert.equal((await env.api.undoLastPick(lid, 1, {})).deckId, league.deck('Anna2'));
   await env.api.makePick(lid, 1, league.deck('Anna2'));
-  await env.api.makePick(lid, 1, league.deck('Bruno1'), { pid: env.uid('Dario') });
-  await env.api.undoLastPick(lid, 1, { expect: null });
-  gp = await env.db.getDoc(`leagues/${lid}/gps/1`);
-  assert.deepEqual(gp.pickedDeckIds, ['Carla1', 'Anna2'].map(league.deck));
   env.as('Dario');
   await env.api.makePick(lid, 1, league.deck('Dario1')); // own deck: allowed
   env.as('Bruno');
@@ -1032,54 +1309,204 @@ test('picks: turn order, deck rules, organizer picks for the pilot on turn, undo
   await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Bruno2')), 'failed-precondition', /già scelto il mazzo/);
 
   env.as('Anna');
-  const matches = await env.api.startRace(lid, 1);
-  const order = ['Carla', 'Anna', 'Dario', 'Bruno'].map(env.uid);
+  const first = await env.api.startRace(lid, 1);
   gp = await env.db.getDoc(`leagues/${lid}/gps/1`);
   assert.equal(gp.status, 'racing');
-  assert.equal(gp.startedAt, START + 2 * HOUR + MINUTE);
-  assert.deepEqual(gp.pilots, order);
+  assert.deepEqual(gp.pilots, ['Carla', 'Anna', 'Dario', 'Bruno'].map(env.uid), 'the draft order');
   assert.deepEqual(gp.deckByPilot, {
-    [order[0]]: league.deck('Carla1'),
-    [order[1]]: league.deck('Anna2'),
-    [order[2]]: league.deck('Dario1'),
-    [order[3]]: league.deck('Anna1'),
+    [env.uid('Carla')]: league.deck('Carla1'),
+    [env.uid('Anna')]: league.deck('Anna2'),
+    [env.uid('Dario')]: league.deck('Dario1'),
+    [env.uid('Bruno')]: league.deck('Anna1'),
   });
-  // The rulebook table for 4 pilots: 1-4 and 2-3, then 1-3 and 2-4, then 1-2 and 3-4.
-  const stored = await env.db.getCollection(`leagues/${lid}/matches`);
-  assert.equal(stored.length, 6);
-  const expected = roundRobin(4).flatMap((r) =>
-    r.matches.map((m) => ({ id: `g1-r${r.round}-${m.table}`, p1: order[m.a - 1], p2: order[m.b - 1], round: r.round, table: m.table }))
-  );
-  assert.deepEqual(expected.map((m) => m.id), ['g1-r1-A', 'g1-r1-B', 'g1-r2-A', 'g1-r2-B', 'g1-r3-A', 'g1-r3-B']);
-  for (const m of expected) {
-    const doc = stored.find((s) => s.id === m.id);
-    assert.deepEqual(doc, { ...m, gp: 1, g1: null, g2: null, status: 'pending', reports: {}, adminResult: null,
-      confirmedAt: null, updatedAt: null, updatedBy: null });
+  assert.equal(first.matches.length, 2);
+  assert.equal(first.bye, null);
+  await rejectsWith(() => env.api.startRace(lid, 1), 'failed-precondition', /già partita/);
+  await rejectsWith(() => env.api.undoLastPick(lid, 1), 'failed-precondition', /non è in corso/);
+  await rejectsWith(() => env.api.makePick(lid, 1, league.deck('Bruno2')), 'failed-precondition', /^Il draft non è in corso\.$/);
+});
+
+test('draft from GP 2: reverse standings order; no deck driven in an earlier GP unless every free deck was', async () => {
+  const env = setup();
+  const league = await buildLeague(env);
+  const { lid } = league;
+  await playGp(env, league, 1, NAMES); // rotation: everybody drives their first deck
+  const pids = NAMES.map(env.uid);
+  const position = new Map((await seasonOf(env, lid)).drivers.map((d) => [d.pid, d.position]));
+  const proposal = await env.api.proposeDraftOrder(lid, 2);
+  assert.equal(proposal.method, 'standings');
+  assert.deepEqual([...proposal.order].sort(), [...pids].sort());
+  for (let i = 1; i < proposal.order.length; i += 1) {
+    assert.ok(position.get(proposal.order[i - 1]) >= position.get(proposal.order[i]), 'the last in the standings first');
   }
-  assert.equal(matches.length, 6);
+  // Only the four GP 1 decks stay in the draft: every pilot drove one of them.
+  for (const name of NAMES) await env.api.setDeckActive(lid, league.deck(`${name}2`), false);
+  await env.api.startDraft(lid, 2, { order: pids, method: 'manual' });
+  let gp = await env.db.getDoc(`leagues/${lid}/gps/2`);
+  assert.deepEqual(gp.driven, Object.fromEntries(NAMES.map((name) => [env.uid(name), [league.deck(`${name}1`)]])));
+  const driven = /^Hai già guidato questo mazzo in un GP precedente\.$/;
+  await rejectsWith(() => env.api.makePick(lid, 2, league.deck('Anna1')), 'failed-precondition', driven);
+  await env.api.makePick(lid, 2, league.deck('Carla1'));
+  await rejectsWith(
+    () => env.api.makePick(lid, 2, league.deck('Bruno1'), { pid: env.uid('Bruno') }),
+    'failed-precondition',
+    /^Ha già guidato questo mazzo in un GP precedente\.$/
+  );
+  env.as('Bruno');
+  await env.api.makePick(lid, 2, league.deck('Anna1'));
+  env.as('Carla');
+  await env.api.makePick(lid, 2, league.deck('Bruno1'));
+  // Dario drove the only deck still free: it is allowed again.
+  env.as('Dario');
+  await env.api.makePick(lid, 2, league.deck('Dario1'));
+  gp = await env.db.getDoc(`leagues/${lid}/gps/2`);
+  assert.deepEqual(gp.pickedDeckIds, ['Carla1', 'Anna1', 'Bruno1', 'Dario1'].map(league.deck));
+});
+
+// ------------------------------------------------------------------------------------------------ race
+
+function setupCountingBatches() {
+  const sizes = [];
+  const control = { failGp: false };
+  const env = setup({
+    wrapDb: (db) => ({
+      ...db,
+      batch(ops) {
+        sizes.push(ops.length);
+        return db.batch(ops);
+      },
+      updateDoc(path, patch) {
+        if (control.failGp && /\/gps\/\d+$/.test(path)) {
+          return Promise.reject(Object.assign(new Error('Rete assente.'), { code: 'unavailable' }));
+        }
+        return db.updateDoc(path, patch);
+      },
+    }),
+  });
+  return { env, sizes, control };
+}
+
+test('Swiss rounds: interrupted start, round 1 at random, refusals, redo, no rematch, one bye per round', async () => {
+  const { env, sizes, control } = setupCountingBatches();
+  const league = await buildLeague(env, { pilots: ['Elena'] });
+  const { lid } = league;
+  const pilots = league.names.map(env.uid);
+  await draftGp(env, league, 1);
+  env.as('Bruno');
+  await rejectsWith(() => env.api.startRace(lid, 1), 'permission-denied');
+  env.as('Anna');
+  await rejectsWith(() => env.api.pairNextRound(lid, 1), 'failed-precondition', /^La gara di questo GP non è ancora partita\.$/);
+  await rejectsWith(() => env.api.markAbsent(lid, 1, pilots[0]), 'failed-precondition', /gara del GP è partita/);
+  // Leftovers of an interrupted earlier start (another GP's match is left alone).
+  const leftover = { gp: 1, round: 9, table: 'A', p1: pilots[0], p2: pilots[1], d1: 'x_1', d2: 'y_1', ...NO_RESULT };
+  await env.db.setDoc(`leagues/${lid}/matches/g1-r9-A`, leftover);
+  await env.db.setDoc(`leagues/${lid}/matches/g2-r9-A`, { ...leftover, gp: 2 });
+  // First attempt: the GP update fails after the matches were written.
+  control.failGp = true;
+  sizes.length = 0;
+  await rejectsWith(() => env.api.startRace(lid, 1), 'unavailable');
+  assert.deepEqual(sizes, [1, 2], 'the leftover deleted, then the 2 matches of round 1');
+  assert.equal(await env.db.getDoc(`leagues/${lid}/matches/g1-r9-A`), null, 'leftover removed');
+  assert.ok(await env.db.getDoc(`leagues/${lid}/matches/g2-r9-A`), 'other GPs untouched');
+  await env.db.deleteDoc(`leagues/${lid}/matches/g2-r9-A`);
+  assert.equal((await env.db.getDoc(`leagues/${lid}/gps/1`)).status, 'draft');
+  // Second attempt: the matches of the first one are replaced, the GP races.
+  control.failGp = false;
+  sizes.length = 0;
+  env.tick(MINUTE);
+  const r1 = await env.api.startRace(lid, 1);
+  assert.deepEqual(sizes, [2, 2]);
+  assert.deepEqual([r1.round, r1.rematches], [1, 0]);
+  assert.deepEqual(r1.matches.map((m) => m.id), ['g1-r1-A', 'g1-r1-B']);
+  let gp = await env.db.getDoc(`leagues/${lid}/gps/1`);
+  assert.equal(gp.status, 'racing');
+  assert.deepEqual(gp.pilots, pilots, 'the draft order');
+  assert.deepEqual(gp.deckByPilot, Object.fromEntries(pilots.map((pid, i) => [pid, league.deck(DECK_KEYS[i])])));
+  assert.deepEqual(gp.byes, { 1: r1.bye });
+  assert.deepEqual(gp.absent, []);
+  assert.equal(gp.startedAt, START + MINUTE);
+  assert.deepEqual([r1.bye, ...r1.matches.flatMap((m) => [m.p1, m.p2])].sort(), [...pilots].sort(), 'all play or rest');
+  for (const m of r1.matches) {
+    assert.deepEqual(m, { ...m, gp: 1, round: 1, d1: gp.deckByPilot[m.p1], d2: gp.deckByPilot[m.p2], ...NO_RESULT });
+    assert.deepEqual(await env.db.getDoc(`leagues/${lid}/matches/${m.id}`), m);
+  }
   for (const path of Object.keys(rawDb(env)).filter((p) => p.includes('/matches/'))) {
     assert.ok(!('id' in rawDb(env)[path]), 'matches are stored without id');
   }
-  await rejectsWith(() => env.api.startRace(lid, 1), 'failed-precondition', /già partita/);
-  await rejectsWith(() => env.api.undoLastPick(lid, 1), 'failed-precondition', /non è in corso/);
+
+  // Round 2 waits for every result of round 1.
+  const label = (m) => `${env.nameOf(m.p1)}–${env.nameOf(m.p2)} al turno 1`;
+  const err = await rejectsWith(
+    () => env.api.pairNextRound(lid, 1),
+    'failed-precondition',
+    exactly(
+      `Il turno 2 del GP 1 non si può ancora generare: mancano i risultati di 2 partite (${label(r1.matches[0])} e ` +
+        `${label(r1.matches[1])}). Ogni partita deve avere un risultato confermato o una sconfitta a tavolino.`
+    )
+  );
+  assert.deepEqual(err.unfinished, { pending: ['g1-r1-A', 'g1-r1-B'], reported: [], disputed: [] });
+  env.as('Bruno');
+  await rejectsWith(() => env.api.pairNextRound(lid, 1), 'permission-denied');
+  // Redo: round 1 paired again while none of its matches has a result.
+  env.as('Anna');
+  const again = await env.api.pairNextRound(lid, 1, { redo: true });
+  assert.equal(again.round, 1);
+  assert.deepEqual(await matchesOf(env, lid, 1), again.matches);
+  assert.deepEqual((await env.db.getDoc(`leagues/${lid}/gps/1`)).byes, { 1: again.bye });
+  const [first] = again.matches;
+  env.as(env.nameOf(first.p1));
+  await env.api.reportResult(lid, first.id, scoreFor(first, first.p1));
+  env.as('Anna');
+  await rejectsWith(
+    () => env.api.pairNextRound(lid, 1, { redo: true }),
+    'failed-precondition',
+    /^Gli accoppiamenti si possono rifare solo finché nessuna partita del turno ha un risultato\.$/
+  );
+  await env.api.clearResult(lid, first.id);
+
+  // Three rounds: no rematch, a different pilot rests every round.
+  const ranking = ['Elena', 'Carla', 'Anna', 'Dario', 'Bruno'];
+  const rounds = [again];
+  for (;;) {
+    const round = rounds[rounds.length - 1];
+    await playByRanking(env, league, round.matches, ranking);
+    if (round.round === 3) break;
+    rounds.push(await env.api.pairNextRound(lid, 1));
+  }
+  assert.deepEqual(rounds.map((r) => [r.round, r.matches.length, r.rematches]), [[1, 2, 0], [2, 2, 0], [3, 2, 0]]);
+  const pairs = rounds.flatMap((r) => r.matches.map((m) => [m.p1, m.p2].sort().join()));
+  assert.equal(new Set(pairs).size, 6, 'no rematch in the GP');
+  const byes = rounds.map((r) => r.bye);
+  assert.equal(new Set(byes).size, 3, 'a different pilot rests every round');
+  gp = await env.db.getDoc(`leagues/${lid}/gps/1`);
+  assert.deepEqual(gp.byes, { 1: byes[0], 2: byes[1], 3: byes[2] });
+  await rejectsWith(() => env.api.pairNextRound(lid, 1), 'failed-precondition', /^Il GP 1 ha già tutti i turni previsti \(3\)\.$/);
+
+  // The bye is a 2-0 win for the pilot and the deck.
+  const final = await env.api.completeGp(lid, 1);
+  const ref = refTotals(await matchesOf(env, lid, 1), [gp]);
+  for (const row of final.pilots) {
+    assert.equal(row.points, ref.drivers[row.pid], env.nameOf(row.pid));
+    assert.equal(row.byes, byes.includes(row.pid) ? 1 : 0);
+  }
+  for (const team of final.teams) assert.equal(team.points, ref.constructors[team.ownerId] || 0, env.nameOf(team.ownerId));
 });
 
 // ------------------------------------------------------------------------------------------------ results
 
 test('reportResult: reported, confirmed, disputed, organizer override and clear', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true });
-  const { lid } = league;
-  env.tick(2 * HOUR);
-  const matches = await draftAndRace(env, league, 1, NAMES, { Anna: 'Bruno1', Bruno: 'Carla1', Carla: 'Dario1', Dario: 'Anna1' });
-  const m = matches.find((x) => x.id === 'g1-r1-A'); // Anna (p1) vs Dario (p2)
-  assert.equal(m.p1, env.uid('Anna'));
-  assert.equal(m.p2, env.uid('Dario'));
+  const league = await raceGp1(env, { pilots: ['Elena', 'Fabio', 'Gaia', 'Ivo'] }); // 4 matches in round 1
+  const { lid, matches } = league;
+  const anna = env.uid('Anna');
+  const m = matches.find((x) => x.p1 !== anna && x.p2 !== anna);
+  const [p1, p2] = [env.nameOf(m.p1), env.nameOf(m.p2)];
+  const outsider = NAMES.find((n) => n !== p1 && n !== p2 && n !== 'Anna');
 
-  env.as('Carla');
+  env.as(outsider);
   await rejectsWith(() => env.api.reportResult(lid, m.id, { g1: 2, g2: 0 }), 'permission-denied', /tue partite/);
-  await rejectsWith(() => env.api.reportResult(lid, m.id, { g1: 2, g2: 0 }, { asPid: env.uid('Anna') }), 'permission-denied');
-  env.as('Dario');
+  await rejectsWith(() => env.api.reportResult(lid, m.id, { g1: 2, g2: 0 }, { asPid: m.p1 }), 'permission-denied');
+  env.as(p2);
   await rejectsWith(() => env.api.reportResult(lid, m.id, { g1: 1, g2: 1 }), 'invalid-argument', /2-0, 2-1/);
   await rejectsWith(() => env.api.reportResult(lid, 'g1-r9-Z', { g1: 2, g2: 0 }), 'not-found');
   env.tick(MINUTE);
@@ -1089,36 +1516,38 @@ test('reportResult: reported, confirmed, disputed, organizer override and clear'
   assert.equal(doc.status, 'reported');
   assert.equal(doc.g1, 2);
   assert.equal(doc.g2, 1);
-  assert.deepEqual(doc.reports, { [env.uid('Dario')]: { g1: 2, g2: 1, at: START + 2 * HOUR + MINUTE, by: env.uid('Dario') } });
-  assert.equal(doc.updatedBy, env.uid('Dario'));
+  assert.deepEqual(doc.reports, { [m.p2]: { g1: 2, g2: 1, at: START + MINUTE, by: m.p2 } });
+  assert.equal(doc.updatedBy, m.p2);
   assert.equal(doc.confirmedAt, null);
 
-  env.as('Anna');
+  env.as(p1);
   env.tick(MINUTE);
   match = await env.api.reportResult(lid, m.id, { g1: '2', g2: '1' });
   doc = await env.db.getDoc(`leagues/${lid}/matches/${m.id}`);
   assert.equal(doc.status, 'confirmed');
-  assert.equal(doc.confirmedAt, START + 2 * HOUR + 2 * MINUTE);
+  assert.equal(doc.confirmedAt, START + 2 * MINUTE);
   assert.equal(doc.adminResult, null);
+  assert.equal(doc.forfeit, null);
+  assert.deepEqual(Object.keys(doc).sort(), ['id', ...Object.keys(m).filter((k) => k !== 'id')].sort(), 'no new fields');
 
   // Another match: the two reports differ → disputed; the organizer settles it.
-  const d = matches.find((x) => x.id === 'g1-r1-B'); // Bruno (p1) vs Carla (p2)
-  env.as('Bruno');
+  const d = matches.find((x) => x !== m && x.p1 !== anna && x.p2 !== anna) || matches.find((x) => x !== m);
+  env.as(env.nameOf(d.p1));
   await env.api.reportResult(lid, d.id, { g1: 2, g2: 0 });
-  env.as('Carla');
+  env.as(env.nameOf(d.p2));
   match = await env.api.reportResult(lid, d.id, { g1: 0, g2: 2 });
   assert.equal(match.status, 'disputed');
-  env.as('Bruno');
   await rejectsWith(() => env.api.adminSetResult(lid, d.id, { g1: 2, g2: 0 }), 'permission-denied');
   env.as('Anna');
   await rejectsWith(() => env.api.adminSetResult(lid, d.id, { g1: 3, g2: 0 }), 'invalid-argument');
   match = await env.api.adminSetResult(lid, d.id, { g1: 1, g2: 2 });
   doc = await env.db.getDoc(`leagues/${lid}/matches/${d.id}`);
   assert.equal(doc.status, 'confirmed');
-  assert.deepEqual(doc.adminResult, { g1: 1, g2: 2, at: env.clock.t, by: env.uid('Anna') });
+  assert.deepEqual(doc.adminResult, { g1: 1, g2: 2, at: env.clock.t, by: anna });
+  assert.equal(doc.forfeit, null);
   assert.equal(Object.keys(doc.reports).length, 2, 'players reports are kept');
   // A later player report does not override the organizer.
-  env.as('Bruno');
+  env.as(env.nameOf(d.p1));
   await env.api.reportResult(lid, d.id, { g1: 2, g2: 1 });
   doc = await env.db.getDoc(`leagues/${lid}/matches/${d.id}`);
   assert.equal(doc.status, 'confirmed');
@@ -1126,187 +1555,282 @@ test('reportResult: reported, confirmed, disputed, organizer override and clear'
   assert.equal(doc.g2, 2);
 
   // The organizer reports on behalf of a player (asPid), or clears the result.
-  const o = matches.find((x) => x.id === 'g1-r2-A'); // Anna vs Carla
+  const other = matches.find((x) => x !== m && x !== d && x.p1 !== anna && x.p2 !== anna);
   env.as('Anna');
-  await rejectsWith(() => env.api.reportResult(lid, o.id, { g1: 2, g2: 0 }, { asPid: env.uid('Bruno') }), 'invalid-argument', /non gioca/);
-  const other = matches.find((x) => x.id === 'g1-r2-B'); // Bruno vs Dario: Anna does not play it
   await rejectsWith(() => env.api.reportResult(lid, other.id, { g1: 2, g2: 0 }), 'invalid-argument', /per quale pilota/);
-  match = await env.api.reportResult(lid, other.id, { g1: 0, g2: 2 }, { asPid: env.uid('Dario') });
-  assert.equal(match.reports[env.uid('Dario')].by, env.uid('Anna'));
+  await rejectsWith(() => env.api.reportResult(lid, other.id, { g1: 2, g2: 0 }, { asPid: anna }), 'invalid-argument', /non gioca/);
+  match = await env.api.reportResult(lid, other.id, { g1: 0, g2: 2 }, { asPid: other.p2 });
+  assert.equal(match.reports[other.p2].by, anna);
   assert.equal(match.status, 'reported');
   match = await env.api.clearResult(lid, other.id);
   doc = await env.db.getDoc(`leagues/${lid}/matches/${other.id}`);
-  assert.equal(doc.status, 'pending');
-  assert.deepEqual(doc.reports, {});
-  assert.equal(doc.g1, null);
-  assert.equal(doc.adminResult, null);
-  env.as('Dario');
+  assert.deepEqual(doc, { ...other, ...NO_RESULT, updatedAt: env.clock.t, updatedBy: anna });
+  env.as(env.nameOf(other.p1));
   await rejectsWith(() => env.api.clearResult(lid, other.id), 'permission-denied');
 });
 
-test('completeGp: blocked until final, unconfirmed results, 3-way tie resolved by a tiebreak, force', async () => {
+test('setForfeit: the absent pilot loses 0-2, both absent lose; players cannot report on it; the organizer replaces or clears it', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true });
-  const { lid } = league;
-  env.tick(2 * HOUR);
-  const matches = await draftAndRace(env, league, 1, NAMES, { Anna: 'Bruno1', Bruno: 'Carla1', Carla: 'Dario1', Dario: 'Anna1' });
-  const [anna, bruno, carla, dario] = NAMES.map(env.uid);
-  await rejectsWith(() => env.api.completeGp(lid, 1), 'failed-precondition', /Mancano ancora 6 risultati/);
-  env.as('Bruno');
-  await rejectsWith(() => env.api.completeGp(lid, 1), 'permission-denied');
-  env.as('Anna');
+  const league = await raceGp1(env);
+  const { lid, matches } = league;
+  const anna = env.uid('Anna');
+  const m = matches.find((x) => x.p1 !== anna && x.p2 !== anna);
+  const [p1, p2] = [env.nameOf(m.p1), env.nameOf(m.p2)];
 
-  // Cycle Anna > Bruno > Carla > Anna (2-1 each) and all three beat Dario 2-0: same wins and game difference.
-  const winners = { [`${anna}|${bruno}`]: anna, [`${bruno}|${carla}`]: bruno, [`${carla}|${anna}`]: carla };
-  const winnerOf = (m) => winners[`${m.p1}|${m.p2}`] || winners[`${m.p2}|${m.p1}`] || (m.p1 === dario ? m.p2 : m.p1);
-  for (const m of matches) {
-    const winner = winnerOf(m);
-    const close = m.p1 !== dario && m.p2 !== dario;
-    env.as(env.nameOf(m.p1));
-    await env.api.reportResult(lid, m.id, scoreFor(m, winner, close));
+  env.as(p1);
+  await rejectsWith(() => env.api.setForfeit(lid, m.id, [m.p2]), 'permission-denied');
+  await env.api.reportResult(lid, m.id, { g1: 2, g2: 0 });
+  env.as('Anna');
+  for (const bad of [[], undefined, null, 42, ['a/b'], [m.p1, m.p2, m.p1]]) {
+    await rejectsWith(() => env.api.setForfeit(lid, m.id, bad), 'invalid-argument', /assente/);
+  }
+  await rejectsWith(() => env.api.setForfeit(lid, m.id, ['outsider']), 'invalid-argument', /non gioca/);
+  await rejectsWith(() => env.api.setForfeit(lid, 'g1-r9-Z', [m.p1]), 'not-found');
+
+  env.tick(MINUTE);
+  let match = await env.api.setForfeit(lid, m.id, m.p1);
+  let doc = await env.db.getDoc(`leagues/${lid}/matches/${m.id}`);
+  assert.deepEqual(match, doc);
+  const reports = { [m.p1]: { g1: 2, g2: 0, at: START, by: m.p1 } };
+  assert.deepEqual(doc, {
+    ...m,
+    g1: 0,
+    g2: 2,
+    status: 'confirmed',
+    reports,
+    adminResult: { forfeit: [m.p1], at: START + MINUTE, by: anna },
+    forfeit: [m.p1],
+    confirmedAt: START + MINUTE,
+    updatedAt: START + MINUTE,
+    updatedBy: anna,
+  });
+  // Nobody reports on a forfeited match, not even an organizer on behalf of a player.
+  for (const name of [p1, p2]) {
+    env.as(name);
+    await rejectsWith(() => env.api.reportResult(lid, m.id, { g1: 2, g2: 1 }), 'failed-precondition', exactly(FORFEITED));
   }
   env.as('Anna');
-  await rejectsWith(() => env.api.completeGp(lid, 1), 'failed-precondition', /6 risultati sono ancora da confermare/);
-  const err = await rejectsWith(() => env.api.completeGp(lid, 1, { force: true }), 'failed-precondition', /spareggio/);
-  assert.match(err.message, /Anna, Bruno e Carla \(1° posto\)/);
-  assert.deepEqual(err.standings.pendingTiebreaks, [{ pids: [anna, bruno, carla].sort(), position: 1 }]);
+  await rejectsWith(() => env.api.reportResult(lid, m.id, { g1: 2, g2: 1 }, { asPid: m.p2 }), 'failed-precondition', exactly(FORFEITED));
 
-  // Tiebreak validation, then the sudden death: Bruno first, Carla second, Anna third.
-  env.as('Dario');
-  await rejectsWith(() => env.api.setTiebreak(lid, 1, { pids: [anna, bruno, carla], order: [bruno, carla, anna] }), 'permission-denied');
-  env.as('Anna');
-  await rejectsWith(() => env.api.setTiebreak(lid, 1, { pids: [anna], order: [anna] }), 'invalid-argument');
-  await rejectsWith(() => env.api.setTiebreak(lid, 1, { pids: [anna, bruno, carla], order: [anna, bruno] }), 'invalid-argument', /ordine/);
-  await rejectsWith(() => env.api.setTiebreak(lid, 1, { pids: [anna, 'outsider'], order: [anna, 'outsider'] }), 'invalid-argument', /piloti di questo GP/);
-  await env.api.setTiebreak(lid, 1, { pids: [carla, anna, bruno], order: [anna, carla, bruno], note: 'prima prova' });
-  const tiebreaks = await env.api.setTiebreak(lid, 1, { pids: [carla, anna, bruno], order: [bruno, carla, anna], note: ' Game secco: Bruno vince ' });
-  assert.equal(tiebreaks.length, 1, 'same pid set: replaced');
-  const gp = await env.db.getDoc(`leagues/${lid}/gps/1`);
-  assert.deepEqual(gp.tiebreaks, [
-    { pids: [anna, bruno, carla].sort(), order: [bruno, carla, anna], note: 'Game secco: Bruno vince', by: anna, at: env.clock.t },
-  ]);
-  await rejectsWith(() => env.api.completeGp(lid, 1), 'failed-precondition', /da confermare/);
-  const final = await env.api.completeGp(lid, 1, { force: true });
-  assert.deepEqual(final.pointsTable, [10, 6, 3, 1]);
-  assert.deepEqual(final.rows.map((r) => [r.pid, r.position, r.points]), [[bruno, 1, 10], [carla, 2, 6], [anna, 3, 3], [dario, 4, 1]]);
-  assert.deepEqual(final.rows[0], {
-    pid: bruno, position: 1, points: 10, deckId: league.deck('Carla1'), deckOwnerId: carla,
-    matchWins: 2, matchLosses: 1, gameWins: 5, gameLosses: 3,
-  });
-  const stored = await env.db.getDoc(`leagues/${lid}/gps/1`);
-  assert.equal(stored.status, 'completed');
-  assert.deepEqual(stored.final, final);
-  assert.equal(stored.completedAt, env.clock.t);
-  assert.equal((await env.api.getLeague(lid)).currentGp, 2);
-  assert.equal((await env.db.getDoc(`leagues/${lid}/gps/2`)).status, 'development');
-  await rejectsWith(() => env.api.completeGp(lid, 1), 'failed-precondition', /già concluso/);
-  await rejectsWith(() => env.api.setTiebreak(lid, 1, { pids: [anna, bruno], order: [anna, bruno] }), 'failed-precondition');
-  await rejectsWith(() => env.api.reportResult(lid, matches[0].id, { g1: 2, g2: 0 }, { asPid: matches[0].p1 }), 'failed-precondition', /in gara/);
-  await rejectsWith(() => env.api.adminSetResult(lid, matches[0].id, { g1: 2, g2: 0 }), 'failed-precondition', /riapri/);
-  // Removing the tiebreak entry is possible while racing (after a reopen).
-  await env.api.reopenGp(lid, 1);
-  assert.deepEqual(await env.api.setTiebreak(lid, 1, { pids: [anna, bruno, carla], order: null }), []);
+  // Both absent: a 0-2 loss for both (forfeit in p1/p2 order).
+  match = await env.api.setForfeit(lid, m.id, [m.p2, m.p1]);
+  assert.deepEqual(match.forfeit, [m.p1, m.p2]);
+  assert.equal(match.g1, 0);
+  assert.equal(match.g2, 0);
+  assert.equal(match.status, 'confirmed');
+  // An organizer's result replaces the forfeit; clearing removes everything.
+  match = await env.api.adminSetResult(lid, m.id, { g1: 2, g2: 1 });
+  doc = await env.db.getDoc(`leagues/${lid}/matches/${m.id}`);
+  assert.equal(doc.forfeit, null);
+  assert.deepEqual(doc.adminResult, { g1: 2, g2: 1, at: env.clock.t, by: anna });
+  await env.api.setForfeit(lid, m.id, [m.p2]);
+  await env.api.clearResult(lid, m.id);
+  doc = await env.db.getDoc(`leagues/${lid}/matches/${m.id}`);
+  assert.deepEqual(doc, { ...m, ...NO_RESULT, updatedAt: env.clock.t, updatedBy: anna });
+  // Then the players report again as usual.
+  env.as(p2);
+  assert.equal((await env.api.reportResult(lid, m.id, { g1: 1, g2: 2 })).status, 'reported');
 });
 
-test('completeGp: why it cannot complete yet, with singular/plural forms; disputed results block a forced completion too', async () => {
+test('markAbsent: forfeits for the matches still to play, double with an absent opponent; no pairing until present', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true });
-  const { lid } = league;
-  env.tick(2 * HOUR);
-  const matches = await draftAndRace(env, league, 1, NAMES, { Anna: 'Bruno1', Bruno: 'Carla1', Carla: 'Dario1', Dario: 'Anna1' });
-  const rank = new Map(['Carla', 'Anna', 'Dario', 'Bruno'].map((name, i) => [env.uid(name), i]));
-  const winnerOf = (m) => (rank.get(m.p1) < rank.get(m.p2) ? m.p1 : m.p2);
-  const loserOf = (m) => (winnerOf(m) === m.p1 ? m.p2 : m.p1);
-  const report = async (m, pid, winner) => {
-    env.as(env.nameOf(pid));
-    await env.api.reportResult(lid, m.id, scoreFor(m, winner));
-  };
-  const complete = (options) => {
-    env.as('Anna');
-    return env.api.completeGp(lid, 1, options);
-  };
-  const [m0, m1, ...rest] = matches;
-  for (const m of rest) for (const pid of [m.p1, m.p2]) await report(m, pid, winnerOf(m));
-
-  await rejectsWith(() => complete(), 'failed-precondition', /^Mancano ancora 2 risultati: il GP non si può concludere\.$/);
-  await report(m0, m0.p1, winnerOf(m0));
-  await rejectsWith(() => complete(), 'failed-precondition', /^Manca ancora 1 risultato: il GP non si può concludere\.$/);
-  await rejectsWith(() => complete({ force: true }), 'failed-precondition', /^Manca ancora 1 risultato/);
-  await report(m1, m1.p1, winnerOf(m1));
-  await rejectsWith(
-    () => complete(),
-    'failed-precondition',
-    /^2 risultati sono ancora da confermare: confermali o correggili, oppure concludi il GP forzando i risultati segnati\.$/
-  );
-  await report(m1, m1.p2, winnerOf(m1));
-  await rejectsWith(
-    () => complete(),
-    'failed-precondition',
-    /^1 risultato è ancora da confermare: confermalo o correggilo, oppure concludi il GP forzando i risultati segnati\.$/
-  );
-
-  // A disputed result never counts: completing (forced or not) asks to settle it first.
-  await report(m0, m0.p2, loserOf(m0));
-  assert.equal((await env.db.getDoc(`leagues/${lid}/matches/${m0.id}`)).status, 'disputed');
-  const single = /^C’è un risultato contestato: correggilo o impostalo come organizzatore prima di concludere il GP\.$/;
-  await rejectsWith(() => complete(), 'failed-precondition', single);
-  await rejectsWith(() => complete({ force: true }), 'failed-precondition', single);
-  await report(m1, m1.p1, loserOf(m1)); // a confirmed result changed by one player: disputed
-  await rejectsWith(
-    () => complete({ force: true }),
-    'failed-precondition',
-    /^Ci sono 2 risultati contestati: correggili o impostali come organizzatore prima di concludere il GP\.$/
-  );
-  assert.equal((await env.db.getDoc(`leagues/${lid}/gps/1`)).status, 'racing', 'nothing written');
-
-  // The organizer settles both: the GP completes.
+  const league = await raceGp1(env);
+  const { lid, matches } = league;
+  const anna = env.uid('Anna');
+  const [m, other] = matches;
+  const leaving = m.p2;
+  const doc = (x) => env.db.getDoc(`leagues/${lid}/matches/${x.id}`);
+  const absentList = async () => (await env.db.getDoc(`leagues/${lid}/gps/1`)).absent;
+  // m: played, waiting for the confirmation. other: its first pilot lost by forfeit.
+  env.as(env.nameOf(m.p1));
+  await env.api.reportResult(lid, m.id, scoreFor(m, m.p1));
   env.as('Anna');
-  for (const m of [m0, m1]) await env.api.adminSetResult(lid, m.id, scoreFor(m, winnerOf(m)));
+  await env.api.setForfeit(lid, other.id, [other.p1]);
+
+  env.as('Bruno');
+  await rejectsWith(() => env.api.markAbsent(lid, 1, leaving), 'permission-denied');
+  await rejectsWith(() => env.api.markPresent(lid, 1, leaving), 'permission-denied');
+  env.as('Anna');
+  await rejectsWith(() => env.api.markAbsent(lid, 1, 'outsider'), 'invalid-argument', /non corre/);
+  await rejectsWith(() => env.api.markAbsent(lid, 1, 'a/b'), 'invalid-argument');
+  await rejectsWith(() => env.api.markAbsent(lid, 9, leaving), 'invalid-argument', /4 GP/);
+  await rejectsWith(() => env.api.markAbsent(lid, 2, leaving), 'not-found', /GP 2/);
+  await rejectsWith(() => env.api.markPresent(lid, 2, leaving), 'not-found', /GP 2/);
+  const reported = await doc(m);
+  assert.deepEqual(await env.api.markAbsent(lid, 1, leaving), [], 'a match already played stays');
+  assert.deepEqual(await doc(m), reported);
+  assert.deepEqual(await absentList(), [leaving]);
+  // A match still to be played (pending, no report) becomes a 0-2 forfeit of the absent pilot.
+  await env.api.clearResult(lid, m.id);
+  env.tick(MINUTE);
+  assert.deepEqual((await env.api.markAbsent(lid, 1, leaving)).map((x) => x.id), [m.id]);
+  const lost = await doc(m);
+  assert.deepEqual(lost.forfeit, [leaving]);
+  assert.equal(lost.status, 'confirmed');
+  assert.deepEqual([lost.g1, lost.g2], [2, 0]);
+  assert.deepEqual(lost.adminResult, { forfeit: [leaving], at: START + MINUTE, by: anna });
+  assert.deepEqual(await env.api.markAbsent(lid, 1, leaving), []);
+  assert.deepEqual(await absentList(), [leaving], 'listed once');
+  // The opponent of a pilot who lost by forfeit leaves too: a double forfeit.
+  assert.deepEqual((await env.api.markAbsent(lid, 1, other.p2)).map((x) => x.id), [other.id]);
+  assert.deepEqual((await doc(other)).forfeit, [other.p1, other.p2]);
+  assert.deepEqual(await absentList(), [leaving, other.p2]);
+
+  // Round 2 pairs only the pilots still there.
+  let r2 = await env.api.pairNextRound(lid, 1);
+  assert.deepEqual(r2.matches.map((x) => [x.p1, x.p2].sort()), [[m.p1, other.p1].sort()]);
+  assert.equal(r2.bye, null);
+  // An absence taken back (the forfeit stays): round 2 paired again, three pilots, one rests.
+  await env.api.markPresent(lid, 1, other.p2);
+  assert.deepEqual(await absentList(), [leaving]);
+  r2 = await env.api.pairNextRound(lid, 1, { redo: true });
+  assert.equal(r2.matches.length, 1);
+  assert.deepEqual([r2.bye, r2.matches[0].p1, r2.matches[0].p2].sort(), [m.p1, other.p1, other.p2].sort());
+  assert.deepEqual((await doc(other)).forfeit, [other.p1, other.p2]);
+
+  // Once the GP is completed, absences need a reopen.
+  await playByRanking(env, league, r2.matches, NAMES);
+  await env.api.completeGp(lid, 1);
+  await rejectsWith(() => env.api.markAbsent(lid, 1, leaving), 'failed-precondition', /riaprilo/);
+  await rejectsWith(() => env.api.markPresent(lid, 1, leaving), 'failed-precondition', /^Le assenze si cambiano solo durante/);
+  await rejectsWith(() => env.api.setForfeit(lid, m.id, [m.p1]), 'failed-precondition', /riapri/);
+});
+
+test('completeGp: every match needs its final result; the errors list the matches; forfeits and byes count', async () => {
+  const env = setup();
+  const league = await raceGp1(env, { pilots: ['Elena'] });
+  const { lid } = league;
+  const anna = env.uid('Anna');
+  const complete = () => {
+    env.as('Anna');
+    return env.api.completeGp(lid, 1);
+  };
+  const report = async (m, pid, score) => {
+    env.as(env.nameOf(pid));
+    await env.api.reportResult(lid, m.id, score);
+  };
+  const tail = ' Ogni partita deve avere un risultato confermato o una sconfitta a tavolino.';
+  const label = (m) => `${env.nameOf(m.p1)}–${env.nameOf(m.p2)} al turno ${m.round}`;
+  const [a, b] = league.matches;
+  let err = await rejectsWith(
+    complete,
+    'failed-precondition',
+    exactly(`Il GP 1 non si può ancora concludere: mancano i risultati di 2 partite (${label(a)} e ${label(b)}).${tail}`)
+  );
+  assert.deepEqual(err.unfinished, { pending: [a.id, b.id], reported: [], disputed: [] });
+  env.as(env.nameOf(a.p1 === anna ? a.p2 : a.p1));
+  await rejectsWith(() => env.api.completeGp(lid, 1), 'permission-denied');
+  await report(a, a.p1, { g1: 2, g2: 0 });
+  await report(b, b.p1, { g1: 2, g2: 0 });
+  await report(b, b.p2, { g1: 0, g2: 2 }); // differs: disputed
+  err = await rejectsWith(
+    complete,
+    'failed-precondition',
+    exactly(
+      `Il GP 1 non si può ancora concludere: il risultato di ${label(a)} è ancora da confermare; ` +
+        `il risultato di ${label(b)} è contestato.${tail}`
+    )
+  );
+  assert.deepEqual(err.unfinished, { pending: [], reported: [a.id], disputed: [b.id] });
+  await report(a, a.p2, { g1: 2, g2: 0 });
+  env.as('Anna');
+  await env.api.adminSetResult(lid, b.id, { g1: 1, g2: 2 });
+  // Round 2: a forfeit and a double forfeit; the GP may end before its last round (the app warns).
+  const r2 = await env.api.pairNextRound(lid, 1);
+  const [c, d] = r2.matches;
+  await env.api.setForfeit(lid, c.id, [c.p1]);
+  await env.api.setForfeit(lid, d.id, [d.p1, d.p2]);
+  assert.equal((await env.db.getDoc(`leagues/${lid}/gps/1`)).status, 'racing', 'nothing written so far');
+
+  env.tick(MINUTE);
   const final = await complete();
-  assert.deepEqual(final.rows.map((r) => env.nameOf(r.pid)), ['Carla', 'Anna', 'Dario', 'Bruno']);
+  const stored = await matchesOf(env, lid, 1);
+  const [gp, decks] = [await env.db.getDoc(`leagues/${lid}/gps/1`), await env.db.getCollection(`leagues/${lid}/decks`)];
+  const { complete: done, counted, total, ...expected } = computeGpResults({
+    gp, matches: stored, settings: DEFAULT_SETTINGS, onlyConfirmed: true, decks,
+  });
+  assert.deepEqual([done, counted, total], [true, 4, 4]);
+  assert.deepEqual(final, expected);
+  assert.deepEqual(Object.keys(final).sort(), ['decks', 'matchPoints', 'pilots', 'teamWinners', 'teams', 'winners']);
+  assert.deepEqual(final.matchPoints, [3, 2, 1, 0]);
+  // The points, computed here from the results: forfeits 2-0, a double forfeit 0-2 for both, byes 2-0.
+  const ref = refTotals(stored, [gp]);
+  for (const row of final.pilots) {
+    assert.equal(row.points, ref.drivers[row.pid], env.nameOf(row.pid));
+    assert.equal(row.deckId, gp.deckByPilot[row.pid]);
+    assert.equal(row.deckOwnerId, ownerOf(row.deckId));
+    assert.equal(row.matchWins + row.matchLosses, 2, 'two rounds: a match or a bye in each');
+    assert.equal(row.byes, Object.values(gp.byes).filter((pid) => pid === row.pid).length);
+  }
+  assert.equal(final.pilots.reduce((s, r) => s + r.forfeits, 0), 3);
+  assert.deepEqual(final.decks.map((r) => r.deckId).sort(), Object.values(gp.deckByPilot).sort());
+  const best = Math.max(...final.pilots.map((r) => r.points));
+  assert.ok(final.winners.length >= 1 && final.winners.every((pid) => ref.drivers[pid] === best));
+
+  assert.deepEqual(Object.keys(gp).sort(), ['id', ...Object.keys(newGpDoc(1))].sort(), 'no other fields');
+  assert.deepEqual([gp.status, gp.completedAt, gp.final], ['completed', START + MINUTE, final]);
+  assert.equal((await env.api.getLeague(lid)).currentGp, 2);
+  assert.deepEqual(await env.db.getDoc(`leagues/${lid}/gps/2`), { id: '2', ...newGpDoc(2) });
+  await rejectsWith(complete, 'failed-precondition', /^Questo GP è già concluso\.$/);
+  await rejectsWith(() => env.api.completeGp(lid, 2), 'failed-precondition', /^La gara di questo GP non è ancora partita\.$/);
+  await rejectsWith(() => env.api.pairNextRound(lid, 1), 'failed-precondition', /^Questo GP è già concluso\.$/);
+  await rejectsWith(() => env.api.reportResult(lid, a.id, { g1: 2, g2: 0 }, { asPid: a.p1 }), 'failed-precondition', /in gara/);
+  await rejectsWith(() => env.api.adminSetResult(lid, a.id, { g1: 2, g2: 0 }), 'failed-precondition', /riapri/);
+  await rejectsWith(() => env.api.clearResult(lid, a.id), 'failed-precondition', /riapri/);
 });
 
 // ------------------------------------------------------------------------------------------------ penalties, reopen
 
-test('penalties: zero points in both championships, also after completion; removePenalty', async () => {
+test('penalties: zero points in GP n in both championships, also after completion; removePenalty', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true });
+  const league = await buildLeague(env);
   const { lid } = league;
-  await playGp1(env, league); // Carla 10 (deck Dario1), Anna 6 (Bruno1), Dario 3 (Anna1), Bruno 1 (Carla1)
-  let season = await seasonOf(env, lid);
-  assert.equal(pointsOf(season, env.uid('Carla')), 10);
-  assert.equal(season.constructors.find((c) => c.pid === env.uid('Dario')).points, 10);
+  // Dario drives Anna's first deck.
+  const picks = { Anna: 'Dario1', Bruno: 'Bruno1', Carla: 'Carla1', Dario: 'Anna1' };
+  await playGp(env, league, 1, ['Carla', 'Anna', 'Dario', 'Bruno'], picks);
+  const gp1 = await env.db.getDoc(`leagues/${lid}/gps/1`);
+  const before = await seasonOf(env, lid);
+  // The penalized pilot: Dario. The owner of the deck he drove keeps the deck's points.
+  const dario = env.uid('Dario');
+  const drove = gp1.deckByPilot[dario];
+  const deckPoints = gp1.final.decks.find((r) => r.deckId === drove).points;
 
   env.as('Bruno');
-  await rejectsWith(() => env.api.addPenalty(lid, 1, { pid: env.uid('Carla'), reason: 'Accordo' }), 'permission-denied');
+  await rejectsWith(() => env.api.addPenalty(lid, 1, { pid: dario, reason: 'Accordo' }), 'permission-denied');
   env.as('Anna');
-  await rejectsWith(() => env.api.addPenalty(lid, 1, { pid: env.uid('Carla'), reason: '  ' }), 'invalid-argument', /motivo/);
+  await rejectsWith(() => env.api.addPenalty(lid, 1, { pid: dario, reason: '  ' }), 'invalid-argument', /motivo/);
   await rejectsWith(() => env.api.addPenalty(lid, 1, { pid: 'nobody', reason: 'x' }), 'not-found');
-  await rejectsWith(() => env.api.addPenalty(lid, 3, { pid: env.uid('Carla'), reason: 'x' }), 'not-found', /GP 3/);
+  await rejectsWith(() => env.api.addPenalty(lid, 3, { pid: dario, reason: 'x' }), 'not-found', /GP 3/);
   env.tick(MINUTE);
-  const penalties = await env.api.addPenalty(lid, 1, { pid: env.uid('Dario'), reason: ' Ha perso apposta ' });
-  assert.deepEqual(penalties, [{ pid: env.uid('Dario'), reason: 'Ha perso apposta', by: env.uid('Anna'), at: env.clock.t }]);
-  await rejectsWith(() => env.api.addPenalty(lid, 1, { pid: env.uid('Dario'), reason: 'Di nuovo' }), 'failed-precondition', /già una penalità/);
-  season = await seasonOf(env, lid);
-  assert.equal(pointsOf(season, env.uid('Dario')), 0, 'no drivers points');
-  assert.equal(season.constructors.find((c) => c.pid === env.uid('Dario')).points, 0, 'no constructors points');
-  assert.equal(pointsOf(season, env.uid('Carla')), 10, 'others keep their points');
-  assert.equal(season.constructors.find((c) => c.pid === env.uid('Anna')).points, 3, 'Anna1 scored 3 with Dario');
+  const penalties = await env.api.addPenalty(lid, 1, { pid: dario, reason: ' Ha perso apposta ' });
+  assert.deepEqual(penalties, [{ pid: dario, reason: 'Ha perso apposta', by: env.uid('Anna'), at: env.clock.t }]);
+  await rejectsWith(() => env.api.addPenalty(lid, 1, { pid: dario, reason: 'Di nuovo' }), 'failed-precondition', /già una penalità/);
+  const after = await seasonOf(env, lid);
+  assert.equal(pointsOf(after, dario), 0, 'no drivers points');
+  assert.equal(after.constructors.find((c) => c.pid === dario).points, 0, 'no constructors points');
+  for (const name of ['Anna', 'Bruno', 'Carla']) {
+    const pid = env.uid(name);
+    assert.equal(pointsOf(after, pid), pointsOf(before, pid), `${name} keeps the drivers points`);
+    if (ownerOf(drove) === pid) {
+      assert.equal(after.constructors.find((c) => c.pid === pid).points, before.constructors.find((c) => c.pid === pid).points);
+      assert.ok(after.constructors.find((c) => c.pid === pid).perGp[1].decks.some((d) => d.deckId === drove && d.points === deckPoints));
+    }
+  }
 
-  const remaining = await env.api.removePenalty(lid, 1, env.uid('Dario'));
+  const remaining = await env.api.removePenalty(lid, 1, dario);
   assert.deepEqual(remaining, []);
-  await rejectsWith(() => env.api.removePenalty(lid, 1, env.uid('Dario')), 'not-found', /non ha penalità/);
-  season = await seasonOf(env, lid);
-  assert.equal(pointsOf(season, env.uid('Dario')), 3);
+  await rejectsWith(() => env.api.removePenalty(lid, 1, dario), 'not-found', /non ha penalità/);
+  assert.deepEqual(await seasonOf(env, lid), before);
   assert.deepEqual((await env.db.getDoc(`leagues/${lid}/gps/1`)).penalties, []);
 });
 
 test('reopenGp: only the last completed GP while the next is in development', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true });
+  const league = await buildLeague(env);
   const { lid } = league;
+  env.as('Anna');
   await rejectsWith(() => env.api.reopenGp(lid, 1), 'failed-precondition', /concluso/);
-  const final = await playGp1(env, league);
+  const final = await playGp(env, league, 1, ['Carla', 'Anna', 'Dario', 'Bruno']);
   env.as('Carla');
   await rejectsWith(() => env.api.reopenGp(lid, 1), 'permission-denied');
   env.as('Anna');
@@ -1320,21 +1844,23 @@ test('reopenGp: only the last completed GP while the next is in development', as
   assert.equal(doc.currentGp, 1);
   assert.equal(doc.status, 'active');
   assert.equal((await env.db.getDoc(`leagues/${lid}/gps/2`)).status, 'development', 'GP 2 is kept');
+  // The draft of GP 2 starts only once GP 1 is completed again (whatever currentGp says).
+  await env.db.updateDoc(`leagues/${lid}`, { currentGp: 2 });
+  await rejectsWith(() => env.api.startDraft(lid, 2), 'failed-precondition', /^Il GP 1 non è ancora concluso\.$/);
+  await env.db.updateDoc(`leagues/${lid}`, { currentGp: 1 });
 
-  // Fix a result (Bruno now beats Carla) and complete again: GP 2 is not recreated.
+  // Fix a result (the loser of the first match now wins) and complete again: GP 2 is not recreated.
   await env.api.setGpSchedule(lid, 2, { date: '2026-02-01T21:00' });
-  const m = (await env.db.getCollection(`leagues/${lid}/matches`)).find(
-    (x) => [x.p1, x.p2].includes(env.uid('Bruno')) && [x.p1, x.p2].includes(env.uid('Carla'))
-  );
-  await env.api.adminSetResult(lid, m.id, scoreFor(m, env.uid('Bruno')));
+  const [m] = await matchesOf(env, lid, 1);
+  await env.api.adminSetResult(lid, m.id, m.g1 > m.g2 ? { g1: 0, g2: 2 } : { g1: 2, g2: 0 });
   const again = await env.api.completeGp(lid, 1);
-  assert.notEqual(JSON.stringify(again.rows), JSON.stringify(final.rows));
+  assert.notEqual(JSON.stringify(again.pilots), JSON.stringify(final.pilots));
   assert.equal((await env.db.getDoc(`leagues/${lid}/gps/2`)).date, '2026-02-01T21:00');
   doc = await env.api.getLeague(lid);
   assert.equal(doc.currentGp, 2);
 
-  // Once GP 2 leaves development, GP 1 cannot be reopened.
-  await env.api.startDraft(lid, 2, { order: NAMES.map(env.uid), method: 'manual' });
+  // Once the GP 2 draft starts, GP 1 cannot be reopened.
+  await draftGp(env, league, 2);
   await rejectsWith(() => env.api.reopenGp(lid, 1), 'failed-precondition', /ultimo GP concluso/);
   gp1 = await env.db.getDoc(`leagues/${lid}/gps/1`);
   assert.equal(gp1.status, 'completed');
@@ -1374,10 +1900,8 @@ test('setGpSchedule: date and reveal time validation', async () => {
 
 test('permission errors: players cannot call organizer methods, nobody signed in cannot write', async () => {
   const env = setup();
-  const league = await buildLeague(env, { lists: true, reveal: true });
-  const { lid } = league;
-  env.tick(2 * HOUR);
-  const matches = await draftAndRace(env, league, 1, NAMES, { Anna: 'Bruno1', Bruno: 'Carla1', Carla: 'Dario1', Dario: 'Anna1' });
+  const league = await raceGp1(env);
+  const { lid, matches } = league;
   const carla = env.uid('Carla');
   const calls = {
     getInviteCode: () => env.api.getInviteCode(lid),
@@ -1387,20 +1911,23 @@ test('permission errors: players cannot call organizer methods, nobody signed in
     updateParticipant: () => env.api.updateParticipant(lid, carla, { displayName: 'Carlotta' }),
     setDeckActive: () => env.api.setDeckActive(lid, league.deck('Anna1'), false),
     setGpSchedule: () => env.api.setGpSchedule(lid, 1, { date: '2026-03-05' }),
-    startDraft: () => env.api.startDraft(lid, 1, { order: NAMES.map(env.uid) }),
+    startDraft: () => env.api.startDraft(lid, 1),
+    makePick: () => env.api.makePick(lid, 1, league.deck('Anna2'), { pid: carla }),
     undoLastPick: () => env.api.undoLastPick(lid, 1),
     startRace: () => env.api.startRace(lid, 1),
     adminSetResult: () => env.api.adminSetResult(lid, matches[0].id, { g1: 2, g2: 0 }),
+    setForfeit: () => env.api.setForfeit(lid, matches[0].id, [matches[0].p1]),
+    markAbsent: () => env.api.markAbsent(lid, 1, carla),
+    markPresent: () => env.api.markPresent(lid, 1, carla),
+    pairNextRound: () => env.api.pairNextRound(lid, 1),
     clearResult: () => env.api.clearResult(lid, matches[0].id),
-    setTiebreak: () => env.api.setTiebreak(lid, 1, { pids: [carla, env.uid('Anna')], order: [carla, env.uid('Anna')] }),
     addPenalty: () => env.api.addPenalty(lid, 1, { pid: carla, reason: 'x' }),
     removePenalty: () => env.api.removePenalty(lid, 1, carla),
-    completeGp: () => env.api.completeGp(lid, 1, { force: true }),
+    completeGp: () => env.api.completeGp(lid, 1),
     reopenGp: () => env.api.reopenGp(lid, 1),
     deleteLeague: () => env.api.deleteLeague(lid),
     saveDeckMeta: () => env.api.saveDeckMeta(lid, { ownerId: env.uid('Anna'), slot: 1, name: 'Mio' }),
     saveDecklist: () => env.api.saveDecklist(lid, { deckId: league.deck('Anna1'), text: DECKS[0].text }),
-    makePickForOthers: () => env.api.makePick(lid, 1, league.deck('Anna1'), { pid: env.uid('Anna') }),
   };
   env.as('Bruno');
   const before = JSON.stringify(rawDb(env));
@@ -1421,10 +1948,13 @@ test('permission errors: players cannot call organizer methods, nobody signed in
     createLeague: () => env.api.createLeague({ name: 'Anonima' }),
     joinLeague: () => env.api.joinLeague(lid, league.code),
     reportResult: () => env.api.reportResult(lid, matches[0].id, { g1: 2, g2: 0 }),
-    makePick: () => env.api.makePick(lid, 1, league.deck('Anna1')),
     saveDecklist: () => env.api.saveDecklist(lid, { deckId: league.deck('Anna1'), text: DECKS[0].text }),
     getInviteCode: () => env.api.getInviteCode(lid),
     listMyLeagues: () => env.api.listMyLeagues(),
+    startDraft: () => env.api.startDraft(lid, 1),
+    makePick: () => env.api.makePick(lid, 1, league.deck('Anna2')),
+    setForfeit: () => env.api.setForfeit(lid, matches[0].id, [matches[0].p1]),
+    markAbsent: () => env.api.markAbsent(lid, 1, carla),
   };
   for (const [name, call] of Object.entries(writes)) {
     let error = null;
@@ -1457,8 +1987,10 @@ test('watchLeague: one coalesced snapshot per microtask, gps sorted, unsubscribe
   assert.equal(calls.length, 1, 'the five listeners are merged into one first snapshot');
   const first = calls[0].data;
   assert.equal(calls[0].error, undefined);
+  assert.deepEqual(Object.keys(first).sort(), ['decks', 'gps', 'league', 'matches', 'participants']);
   assert.equal(first.league.id, lid);
   assert.equal(first.league.settings.gpCount, 4);
+  assert.deepEqual(first.league.settings.matchPoints, [3, 2, 1, 0]);
   assert.equal(first.participants.length, 4);
   assert.equal(first.decks.length, 8);
   assert.deepEqual(first.gps.map((g) => g.number), [1]);
@@ -1477,17 +2009,24 @@ test('watchLeague: one coalesced snapshot per microtask, gps sorted, unsubscribe
   assert.equal(second.league.name, 'Rinominata');
   assert.equal(second.participants.find((p) => p.id === env.uid('Bruno')).displayName, 'Bruno B.');
   assert.deepEqual(second.gps.map((g) => g.number), [1, 2, 10], 'sorted by number, not by id');
-
-  // API writes are delivered too.
-  await env.api.updateLeague(lid, { registrationOpen: false });
+  await env.db.batch([
+    { type: 'delete', path: `leagues/${lid}/gps/10` },
+    { type: 'delete', path: `leagues/${lid}/gps/2` },
+  ]);
   await settle();
   assert.equal(calls.length, 3);
-  assert.equal(calls[2].data.league.registrationOpen, false);
+
+  // API writes are delivered too.
+  env.as('Anna');
+  await env.api.updateLeague(lid, { registrationOpen: false });
+  await settle();
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].data.league.registrationOpen, false);
 
   stop();
   await env.api.updateLeague(lid, { registrationOpen: true });
   await settle();
-  assert.equal(calls.length, 3, 'no callback after unsubscribe');
+  assert.equal(calls.length, 4, 'no callback after unsubscribe');
   stop(); // idempotent
 });
 
@@ -1533,6 +2072,13 @@ test('watchLeague: missing league gives null, deletion too; errors are reported 
           unsubscribe();
         };
       },
+      watchDoc(path, onNext, onError) {
+        const unsubscribe = db.watchDoc(path, onNext, onError);
+        return () => {
+          detached += 1;
+          unsubscribe();
+        };
+      },
     }),
   });
   failing.as('Anna');
@@ -1543,7 +2089,7 @@ test('watchLeague: missing league gives null, deletion too; errors are reported 
   assert.equal(results.length, 1);
   assert.equal(results[0].data, null);
   assert.equal(results[0].error.code, 'permission-denied');
-  assert.equal(detached, 3, 'participants, decks and gps listeners detached');
+  assert.equal(detached, 4, 'league, participants, decks and gps listeners detached');
   await failing.api.updateLeague(flid, { name: 'Altro nome' });
   await settle();
   assert.equal(results.length, 1, 'nothing after the error');
@@ -1551,55 +2097,11 @@ test('watchLeague: missing league gives null, deletion too; errors are reported 
 
 // ------------------------------------------------------------------------------------------------ deleteLeague
 
-/** setup() whose store records the number of writes of every batch in `sizes`. */
-function setupCountingBatches() {
-  const sizes = [];
-  const env = setup({
-    wrapDb: (db) => ({
-      ...db,
-      batch(ops) {
-        sizes.push(ops.length);
-        return db.batch(ops);
-      },
-    }),
-  });
-  return { env, sizes };
-}
-
-test('startRace with 7 pilots: matches in batches the security rules accept, then the GP', async () => {
-  const { env, sizes } = setupCountingBatches();
-  const league = await buildLeague(env, { lists: true, reveal: true });
-  const { lid } = league;
-  env.tick(2 * HOUR);
-  env.as('Anna');
-  const extra = [];
-  for (const name of ['Elena', 'Fabio', 'Gaia']) extra.push(await env.api.addManagedParticipant(lid, { displayName: name, joinedGp: 1 }));
-  const order = [...NAMES.map(env.uid), ...extra];
-  await env.api.startDraft(lid, 1, { order, method: 'manual' });
-  const deckKeys = ['Anna1', 'Bruno1', 'Carla1', 'Dario1', 'Anna2', 'Bruno2', 'Carla2'];
-  for (const [i, pid] of order.entries()) await env.api.makePick(lid, 1, league.deck(deckKeys[i]), { pid });
-  // A leftover of an interrupted earlier start (another GP's match is left alone).
-  const leftover = { gp: 1, round: 9, table: 'A', p1: order[0], p2: order[1], g1: null, g2: null, status: 'pending', reports: {}, adminResult: null, confirmedAt: null, updatedAt: null, updatedBy: null };
-  await env.db.setDoc(`leagues/${lid}/matches/g1-r9-A`, leftover);
-  await env.db.setDoc(`leagues/${lid}/matches/g2-r9-A`, { ...leftover, gp: 2 });
-  sizes.length = 0;
-  const matches = await env.api.startRace(lid, 1);
-  assert.equal(matches.length, 21);
-  assert.ok(sizes.length >= 6 && sizes.every((s) => s <= 4), `batch sizes: ${sizes.join(', ')}`);
-  assert.equal(await env.db.getDoc(`leagues/${lid}/matches/g1-r9-A`), null, 'leftover removed');
-  assert.ok(await env.db.getDoc(`leagues/${lid}/matches/g2-r9-A`), 'other GPs untouched');
-  await env.db.deleteDoc(`leagues/${lid}/matches/g2-r9-A`);
-  const gp = await env.db.getDoc(`leagues/${lid}/gps/1`);
-  assert.equal(gp.status, 'racing');
-  assert.deepEqual(gp.pilots, order);
-  assert.equal(Object.keys(rawDb(env)).filter((p) => p.startsWith(`leagues/${lid}/matches/`)).length, 21);
-});
-
 test('deleteLeague removes every document of the league and the owner reference', async () => {
   const { env, sizes } = setupCountingBatches();
-  const league = await buildLeague(env, { lists: true, reveal: true });
+  const league = await buildLeague(env);
   const { lid } = league;
-  await playGp1(env, league);
+  await playGp(env, league, 1, NAMES);
   env.as('Anna');
   // A GP 2 list too, so decklists of several versions exist.
   await env.api.saveDecklist(lid, { deckId: league.deck('Anna1'), text: withChanges(DECKS[0], 2) });
@@ -1630,36 +2132,60 @@ test('deleteLeague removes every document of the league and the owner reference'
 
 // ------------------------------------------------------------------------------------------------ full season
 
-test('full season: 4 GPs, 4 constructors, a pilot-only joiner from GP 3, champions', async () => {
+test('full season: rulebook draft orders, Swiss rounds, an absence, a pilot leaving, a late joiner, champions', async () => {
   const env = setup({ rngSeed: 2026 });
-  const league = await buildLeague(env, { lists: true, reveal: true });
+  const league = await buildLeague(env, { lists: true, reveal: true, pilots: ['Elena'] });
   const { lid } = league;
-  const [anna, bruno, carla, dario] = NAMES.map(env.uid);
-  const names = (pids) => pids.map(env.nameOf);
+  const [anna, bruno, carla, dario, elena] = league.names.map(env.uid);
+  env.tick(2 * HOUR); // GP 1 lists public before the draft
 
-  // ---- GP 1: order by dice (logic helper), ranking Carla, Anna, Dario, Bruno.
-  env.tick(2 * HOUR);
-  const participants1 = await env.db.getCollection(`leagues/${lid}/participants`);
-  const eligible1 = eligiblePilots({ participants: participants1, gpNumber: 1 });
-  assert.deepEqual([...eligible1].sort(), [anna, bruno, carla, dario].sort());
-  const dice1 = rollDiceOrder(eligible1, seeded(1));
-  await env.api.startDraft(lid, 1, { order: dice1.order, dice: dice1.dice, method: 'dice' });
-  const picks1 = { Anna: 'Bruno1', Bruno: 'Carla1', Carla: 'Dario1', Dario: 'Anna1' };
-  for (const pid of dice1.order) {
-    env.as(env.nameOf(pid));
-    await env.api.makePick(lid, 1, league.deck(picks1[env.nameOf(pid)]));
-  }
-  env.as('Anna');
-  const matches1 = await env.api.startRace(lid, 1);
-  assert.equal(matches1.length, 6);
-  await playByRanking(env, league, matches1, ['Carla', 'Anna', 'Dario', 'Bruno']);
-  const final1 = await env.api.completeGp(lid, 1);
-  assert.deepEqual(final1.rows.map((r) => [env.nameOf(r.pid), r.points]), [['Carla', 10], ['Anna', 6], ['Dario', 3], ['Bruno', 1]]);
-  assert.equal(final1.rows[0].deckOwnerId, dario);
+  const rankings = {
+    1: ['Carla', 'Elena', 'Anna', 'Dario', 'Bruno'],
+    2: ['Anna', 'Bruno', 'Carla', 'Dario', 'Elena'],
+    3: ['Gaia', 'Dario', 'Elena', 'Carla', 'Bruno', 'Anna'],
+    4: ['Elena', 'Carla', 'Gaia', 'Anna', 'Bruno', 'Dario'],
+  };
+  const finals = {};
+  // GP n: the rulebook order without `skip` (absent all evening), every pilot picks the first deck allowed,
+  // three Swiss rounds (`during` runs before the results of each round).
+  const race = async (n, { skip = [], during } = {}) => {
+    env.as('Anna');
+    const proposal = await env.api.proposeDraftOrder(lid, n);
+    assert.equal(proposal.method, n === 1 ? 'dice' : 'standings');
+    const order = proposal.order.filter((pid) => !skip.includes(pid));
+    const dice = proposal.dice && Object.fromEntries(Object.entries(proposal.dice).filter(([pid]) => order.includes(pid)));
+    await env.api.startDraft(lid, n, { order, dice, method: proposal.method });
+    for (const pid of order) {
+      const [deckId] = allowedDecks(await env.db.getDoc(`leagues/${lid}/gps/${n}`), pid).decks;
+      env.as(env.nameOf(pid));
+      await env.api.makePick(lid, n, deckId);
+    }
+    env.as('Anna');
+    let round = await env.api.startRace(lid, n);
+    for (;;) {
+      if (during) await during(round);
+      await playByRanking(env, league, round.matches, rankings[n]);
+      if (round.round === 3) break;
+      round = await env.api.pairNextRound(lid, n);
+    }
+    finals[n] = await env.api.completeGp(lid, n);
+    const gp = await env.db.getDoc(`leagues/${lid}/gps/${n}`);
+    const ref = refTotals(await matchesOf(env, lid, n), [gp]);
+    for (const row of finals[n].pilots) assert.equal(row.points, ref.drivers[row.pid], `GP ${n}: ${env.nameOf(row.pid)}`);
+    for (const team of finals[n].teams) {
+      assert.equal(team.points, ref.constructors[team.ownerId] || 0, `GP ${n}: team ${env.nameOf(team.ownerId)}`);
+    }
+    // The decks nobody picked score nothing.
+    assert.deepEqual(finals[n].decks.map((r) => r.deckId).sort(), Object.values(gp.deckByPilot).sort());
+    return { gp, order };
+  };
+
+  // ---- GP 1: five pilots, one rests each round.
+  const gp1 = (await race(1)).gp;
+  assert.equal(new Set(Object.values(gp1.byes)).size, 3);
+  assert.equal(gp1.revealAt, START + HOUR, 'a past reveal is kept');
 
   // ---- GP 2 development: deck development within the 5-change limit.
-  let doc = await env.api.getLeague(lid);
-  assert.equal(doc.currentGp, 2);
   const b1 = league.deck('Bruno1');
   env.as('Bruno');
   const six = await rejectsWith(
@@ -1673,156 +2199,156 @@ test('full season: 4 GPs, 4 constructors, a pilot-only joiner from GP 3, champio
   assert.equal(swap.changes, 0, 'main/side moves are free');
   assert.ok(swap.diff.toMain.length > 0 && swap.diff.toSide.length > 0);
   const five = await env.api.saveDecklist(lid, { deckId: b1, text: withChanges(DECKS[2], 5) });
-  assert.equal(five.gp, 2);
-  assert.equal(five.changes, 5);
-  assert.equal(five.maxChanges, 5);
-  assert.equal(five.diff.changes, 5);
+  assert.deepEqual([five.gp, five.changes, five.maxChanges], [2, 5, 5]);
   assert.match(five.changesMessage, /5 cambi su 5/);
-  let deckB1 = await env.db.getDoc(`leagues/${lid}/decks/${b1}`);
+  const deckB1 = await env.db.getDoc(`leagues/${lid}/decks/${b1}`);
   assert.deepEqual(Object.keys(deckB1.submissions).sort(), ['1', '2']);
   assert.equal(deckB1.submissions['2'].changes, 5);
-  assert.equal(deckB1.submissions['1'].changes, null);
   // The GP 2 version stays hidden from the others until the GP 2 draft starts.
   env.as('Carla');
   assert.deepEqual(await env.api.getDecklist(lid, b1, 2), { hidden: true });
   assert.deepEqual(await env.api.getEffectiveDecklist(lid, b1, 2), { hidden: true });
   assert.equal((await env.api.getEffectiveDecklist(lid, b1, 1)).version, 1, 'the GP 1 version is public');
-  // Carla cannot exceed the limit either; the organizer can.
   await rejectsWith(
     () => env.api.saveDecklist(lid, { deckId: league.deck('Carla1'), text: withChanges(DECKS[4], 8) }),
     'invalid-argument',
     /8 cambi/
   );
   env.as('Anna');
-  const forced = await env.api.saveDecklist(lid, { deckId: league.deck('Carla1'), text: withChanges(DECKS[4], 8) });
-  assert.equal(forced.changes, 8);
+  assert.equal((await env.api.saveDecklist(lid, { deckId: league.deck('Carla1'), text: withChanges(DECKS[4], 8) })).changes, 8);
 
-  // ---- GP 2 draft by standings: fewest points first.
-  const season1 = await seasonOf(env, lid);
-  const participants2 = await env.db.getCollection(`leagues/${lid}/participants`);
-  const order2 = standingsDraftOrder({ pids: eligiblePilots({ participants: participants2, gpNumber: 2 }), season: season1, rng: seeded(5) });
-  assert.deepEqual(names(order2.order), ['Bruno', 'Dario', 'Anna', 'Carla']);
-  assert.equal(order2.dice, null);
-  const proposal2 = await env.api.proposeDraftOrder(lid, 2);
-  assert.deepEqual(proposal2, { order: order2.order, dice: null, method: 'standings' });
-  const started2 = await env.api.startDraft(lid, 2);
-  assert.deepEqual(started2, { order: order2.order, dice: null, method: 'standings' });
-  env.as('Carla');
-  assert.equal((await env.api.getDecklist(lid, b1, 2)).fingerprint, five.fingerprint, 'public after the draft starts');
-  env.as('Bruno');
-  await rejectsWith(() => env.api.makePick(lid, 2, league.deck('Carla1')), 'failed-precondition', /GP precedente/);
-  await env.api.makePick(lid, 2, league.deck('Anna2'));
-  env.as('Dario');
-  await rejectsWith(() => env.api.makePick(lid, 2, league.deck('Anna2')), 'failed-precondition', /già stato scelto/);
-  await rejectsWith(() => env.api.makePick(lid, 2, league.deck('Anna1')), 'failed-precondition', /GP precedente/);
-  env.as('Anna'); // the organizer picks for Dario, on turn
-  await env.api.makePick(lid, 2, league.deck('Carla2'), { pid: dario });
-  await env.api.makePick(lid, 2, league.deck('Dario2'));
-  env.as('Carla');
-  await env.api.makePick(lid, 2, league.deck('Bruno2'));
-  env.as('Anna');
-  const matches2 = await env.api.startRace(lid, 2);
+  // ---- GP 2: Elena is absent all evening: out of the draft, no points.
+  await race(2, {
+    skip: [elena],
+    during: async (round) => {
+      if (round.round > 1) return;
+      env.as('Carla');
+      assert.equal((await env.api.getDecklist(lid, b1, 2)).fingerprint, five.fingerprint, 'public once the draft starts');
+      env.as('Anna');
+    },
+  });
+  assert.equal(finals[2].pilots.find((r) => r.pid === elena), undefined);
 
-  // A pilot-only joiner while GP 2 is racing: plays from GP 3, cannot be a constructor.
-  const enzo = env.as('Enzo');
-  await env.api.joinLeague(lid, league.code, { displayName: 'Enzo', isConstructor: true });
-  const enzoDoc = await env.db.getDoc(`leagues/${lid}/participants/${enzo.uid}`);
-  assert.equal(enzoDoc.joinedGp, 3);
-  assert.equal(enzoDoc.isConstructor, false);
-  env.as('Anna');
-  await rejectsWith(() => env.api.startDraft(lid, 2, { order: [...order2.order, enzo.uid] }), 'failed-precondition');
+  // ---- GP 3: Gaia joins as a pilot and picks first; Dario leaves after the pairings of round 2.
+  const gaia = env.as('Gaia').uid;
+  await env.api.joinLeague(lid, league.code, { displayName: 'Gaia', isConstructor: false });
+  assert.equal((await env.db.getDoc(`leagues/${lid}/participants/${gaia}`)).joinedGp, 3);
+  const third = await race(3, {
+    during: async (round) => {
+      if (round.round !== 2) return;
+      assert.equal((await env.api.markAbsent(lid, 3, dario)).length, 1);
+    },
+  });
+  assert.equal(third.order[0], gaia, 'no standings position yet: first to pick');
+  const darioRow = finals[3].pilots.find((r) => r.pid === dario);
+  assert.equal(darioRow.forfeits, 1);
+  assert.equal(darioRow.matchWins + darioRow.matchLosses, 2, 'not paired after leaving');
 
-  await playByRanking(env, league, matches2, ['Anna', 'Bruno', 'Carla', 'Dario']);
-  await env.api.completeGp(lid, 2);
-  const season2 = await seasonOf(env, lid);
-  assert.deepEqual(
-    NAMES.map((n) => pointsOf(season2, env.uid(n))),
-    [16, 7, 13, 4],
-    'Anna 6+10, Bruno 1+6, Carla 10+3, Dario 3+1'
-  );
-  assert.equal(pointsOf(season2, enzo.uid), 0);
+  // ---- GP 4: a double forfeit on the first match of the evening.
+  await race(4, {
+    during: async (round) => {
+      if (round.round === 1) await env.api.setForfeit(lid, round.matches[0].id, [round.matches[0].p1, round.matches[0].p2]);
+    },
+  });
 
-  // ---- GP 3: five pilots, Enzo (0 points, no placement) picks first.
-  const proposal3 = await env.api.proposeDraftOrder(lid, 3);
-  assert.deepEqual(names(proposal3.order), ['Enzo', 'Dario', 'Bruno', 'Carla', 'Anna']);
-  await env.api.startDraft(lid, 3, { order: proposal3.order, dice: proposal3.dice, method: proposal3.method });
-  const matches3 = await (async () => {
-    const picks = { Enzo: 'Anna1', Dario: 'Bruno1', Bruno: 'Carla1', Carla: 'Dario1', Anna: 'Anna2' };
-    for (const name of names(proposal3.order)) {
-      env.as(name);
-      await env.api.makePick(lid, 3, league.deck(picks[name]));
-    }
-    env.as('Anna');
-    return env.api.startRace(lid, 3);
-  })();
-  assert.equal(matches3.length, 10, '5 pilots: 5 rounds of 2 matches');
-  const gp3 = await env.db.getDoc(`leagues/${lid}/gps/3`);
-  assert.deepEqual(gp3.pilots, proposal3.order);
-  for (const r of roundRobin(5)) {
-    const inRound = matches3.filter((m) => m.round === r.round);
-    assert.equal(inRound.length, 2);
-    const resting = gp3.pilots[r.bye - 1];
-    assert.ok(inRound.every((m) => m.p1 !== resting && m.p2 !== resting), `pilot ${r.bye} rests in round ${r.round}`);
-  }
-  await playByRanking(env, league, matches3, ['Enzo', 'Carla', 'Anna', 'Dario', 'Bruno']);
-  const final3 = await env.api.completeGp(lid, 3);
-  assert.deepEqual(final3.pointsTable, [10, 6, 3, 1, 0]);
-  assert.deepEqual(final3.rows.map((r) => [env.nameOf(r.pid), r.points]), [
-    ['Enzo', 10], ['Carla', 6], ['Anna', 3], ['Dario', 1], ['Bruno', 0],
-  ]);
-
-  // ---- GP 4: Anna and Carla tied on points: the worse GP 3 placement (Anna, 3rd) picks first.
-  const proposal4 = await env.api.proposeDraftOrder(lid, 4);
-  assert.deepEqual(names(proposal4.order), ['Dario', 'Bruno', 'Enzo', 'Anna', 'Carla']);
-  const matches4 = await (async () => {
-    await env.api.startDraft(lid, 4);
-    const picks = { Dario: 'Carla1', Bruno: 'Dario2', Enzo: 'Bruno2', Anna: 'Carla2', Carla: 'Anna1' };
-    for (const name of names(proposal4.order)) {
-      env.as(name);
-      await env.api.makePick(lid, 4, league.deck(picks[name]));
-    }
-    env.as('Anna');
-    return env.api.startRace(lid, 4);
-  })();
-  await playByRanking(env, league, matches4, ['Carla', 'Anna', 'Enzo', 'Bruno', 'Dario']);
-  await env.api.completeGp(lid, 4);
-  doc = await env.api.getLeague(lid);
+  const doc = await env.api.getLeague(lid);
   assert.equal(doc.status, 'finished');
   assert.equal(doc.currentGp, 4);
   assert.equal(await env.db.getDoc(`leagues/${lid}/gps/5`), null, 'no GP after the last one');
-  env.as('Fabio');
+  env.as('Ivo');
   await rejectsWith(() => env.api.joinLeague(lid, league.code), 'failed-precondition', /concluso/);
   env.as('Anna');
   await rejectsWith(() => env.api.startDraft(lid, 4), 'failed-precondition', /concluso/);
 
-  // ---- Champions: drivers Carla (10+3+6+10 = 29), constructors Anna (3+6+10+3+10 = 32).
+  // ---- Standings: the season totals computed here from every match and bye.
+  const all = (await env.db.getCollection(`leagues/${lid}/matches`)).filter((m) => m.gp >= 1 && m.gp <= 4);
+  const ref = refTotals(all, await env.db.getCollection(`leagues/${lid}/gps`));
   let season = await seasonOf(env, lid);
   assert.equal(season.finished, true);
   assert.deepEqual(season.completedGps, [1, 2, 3, 4]);
-  assert.deepEqual(season.champions, { drivers: [carla], constructors: [anna] });
-  const driverPoints = Object.fromEntries(season.drivers.map((d) => [env.nameOf(d.pid), d.points]));
-  assert.deepEqual(driverPoints, { Carla: 29, Anna: 25, Enzo: 13, Bruno: 8, Dario: 5 });
-  const constructorPoints = Object.fromEntries(season.constructors.map((c) => [env.nameOf(c.pid), c.points]));
-  assert.deepEqual(constructorPoints, { Anna: 32, Dario: 27, Bruno: 13, Carla: 8 });
+  for (const d of season.drivers) assert.equal(d.points, ref.drivers[d.pid] || 0, `drivers: ${env.nameOf(d.pid)}`);
+  assert.deepEqual(season.drivers.map((d) => d.pid).sort(), [anna, bruno, carla, dario, elena, gaia].sort());
+  for (const c of season.constructors) assert.equal(c.points, ref.constructors[c.pid] || 0, `constructors: ${env.nameOf(c.pid)}`);
+  assert.deepEqual(season.constructors.map((c) => c.pid).sort(), [anna, bruno, carla, dario].sort());
+  const top = Math.max(...season.drivers.map((d) => d.points));
+  assert.deepEqual(season.champions.drivers, season.drivers.filter((d) => d.position === 1).map((d) => d.pid));
+  assert.ok(season.champions.drivers.every((pid) => ref.drivers[pid] === top));
 
-  // Fair-play penalty after the season: Carla loses GP 4 (10 points) and the drivers' title.
-  await env.api.addPenalty(lid, 4, { pid: carla, reason: 'Accordo sul risultato' });
+  // Fair-play penalty after the season: the GP 4 points of the champion are gone.
+  const champion = season.champions.drivers[0];
+  const gp4Points = finals[4].pilots.find((r) => r.pid === champion).points;
+  await env.api.addPenalty(lid, 4, { pid: champion, reason: 'Accordo sul risultato' });
   season = await seasonOf(env, lid);
-  assert.deepEqual(season.champions.drivers, [anna]);
-  assert.equal(pointsOf(season, carla), 19);
-  await env.api.removePenalty(lid, 4, carla);
+  assert.equal(pointsOf(season, champion), top - gp4Points);
+  await env.api.removePenalty(lid, 4, champion);
 
   // Reopen the last GP of a finished season, then complete it again.
   await env.api.reopenGp(lid, 4);
-  doc = await env.api.getLeague(lid);
-  assert.equal(doc.status, 'active');
-  assert.equal(doc.currentGp, 4);
+  assert.equal((await env.api.getLeague(lid)).status, 'active');
   await env.api.completeGp(lid, 4);
   assert.equal((await env.api.getLeague(lid)).status, 'finished');
   season = await seasonOf(env, lid);
-  assert.deepEqual(season.champions, { drivers: [carla], constructors: [anna] });
-  deckB1 = await env.db.getDoc(`leagues/${lid}/decks/${b1}`);
-  assert.deepEqual(Object.keys(deckB1.submissions).sort(), ['1', '2']);
+  assert.equal(pointsOf(season, champion), top);
+});
+
+// ------------------------------------------------------------------------------------------------ previous version
+
+test('a league created with the previous version (old settings and GP 1 fields) runs the draft and the rounds', async () => {
+  const env = setup();
+  const league = await buildLeague(env, { lists: true, reveal: false });
+  const { lid } = league;
+  // The documents as the first version stored them (the key sets observed on the real championship).
+  const OLD_SETTINGS = {
+    decksPerConstructor: 2,
+    gpCount: 4,
+    maxChanges: 5,
+    maxCopies: 4,
+    maxSide: 15,
+    minMain: 60,
+    pointsByPilots: { '3': [10, 6, 3], '4': [10, 6, 3, 1], '5': [10, 6, 3, 1, 0] },
+    sets: ['dsk', 'dft', 'eoe'],
+  };
+  const OLD_GP1 = {
+    completedAt: null,
+    date: null,
+    deckByPilot: {},
+    dice: null,
+    draftOrder: [],
+    final: null,
+    number: 1,
+    orderMethod: null,
+    penalties: [],
+    pickedDeckIds: [],
+    picks: [],
+    pilots: [],
+    revealAt: null,
+    startedAt: null,
+    status: 'development',
+    tiebreaks: [],
+  };
+  await env.db.updateDoc(`leagues/${lid}`, { settings: OLD_SETTINGS });
+  await env.db.setDoc(`leagues/${lid}/gps/1`, OLD_GP1);
+  // Every read path normalizes the old settings; other league updates keep them as they are.
+  const { settings } = await env.api.getLeague(lid);
+  assert.deepEqual([settings.matchPoints, settings.roundsPerGp], [[3, 2, 1, 0], 3]);
+  env.as('Anna');
+  await env.api.updateLeague(lid, { registrationOpen: true, name: 'Campionato vero' });
+  assert.deepEqual(rawDb(env)[`leagues/${lid}`].settings, OLD_SETTINGS);
+  // The draft writes its fields over the old ones; the race runs the rounds of the default settings.
+  env.tick(MINUTE);
+  await playGp(env, league, 1, NAMES);
+  const gp1 = rawDb(env)[`leagues/${lid}/gps/1`];
+  assert.equal(gp1.status, 'completed');
+  assert.equal(gp1.revealAt, START + MINUTE);
+  assert.deepEqual(gp1.final.matchPoints, [3, 2, 1, 0]);
+  assert.equal((await matchesOf(env, lid, 1)).length, 6, 'three rounds of two matches');
+
+  // Before the GP 1 reveal, an organizer's settings update writes the new shape over the old values.
+  const second = await buildLeague(env, { lists: false, reveal: false });
+  await env.db.updateDoc(`leagues/${second.lid}`, { settings: { ...OLD_SETTINGS, maxChanges: 4 } });
+  env.as('Anna');
+  await env.api.updateLeague(second.lid, { settings: { maxCopies: 3 } });
+  assert.deepEqual(rawDb(env)[`leagues/${second.lid}`].settings, { ...STORED_SETTINGS, maxChanges: 4, maxCopies: 3 });
 });
 
 // ------------------------------------------------------------------------------------------------ demo seed
@@ -1856,29 +2382,32 @@ test('buildDemoDecklists: eight deterministic, legal two-colour decks', () => {
   assert.throws(() => buildDemoDecklists(createPool({ sets: ['dsk'], cards: bundled.cards.filter((c) => !c.basic) })), /terre base/);
 });
 
-test('seedDemoLeague start: four joined players, eight revealed legal lists, GP 1 in development', async () => {
+test('seedDemoLeague start: six joined players, eight revealed legal lists, GP 1 in development', async () => {
   const env = setup();
   assert.equal(env.auth.current(), null);
   const lid = await seedDemoLeague({ api: env.api, auth: env.auth, pool: POOL });
   const users = env.auth.demoUsers();
   assert.deepEqual(users.map((u) => u.displayName), [...DEMO_PLAYERS]);
+  assert.deepEqual(DEMO_PLAYERS, ['Anna', 'Bruno', 'Carla', 'Dario', 'Elena', 'Fabio']);
   assert.equal(env.auth.current().displayName, 'Anna', 'Anna is signed in when nobody was');
   const byName = Object.fromEntries(users.map((u) => [u.displayName, u.uid]));
   const league = await env.api.getLeague(lid);
   assert.equal(league.ownerUid, byName.Anna);
   assert.equal(league.currentGp, 1);
   assert.equal(league.status, 'active');
+  assert.equal(league.registrationOpen, true);
   const participants = await env.db.getCollection(`leagues/${lid}/participants`);
   assert.deepEqual(participants.map((p) => p.displayName).sort(), [...DEMO_PLAYERS]);
-  assert.ok(participants.every((p) => p.isConstructor && p.active && p.joinedGp === 1 && !p.managed));
+  assert.ok(participants.every((p) => p.active && p.joinedGp === 1 && !p.managed));
+  for (const p of participants) assert.equal(p.isConstructor, DEMO_CONSTRUCTORS.includes(p.displayName), p.displayName);
   const gp1 = await env.db.getDoc(`leagues/${lid}/gps/1`);
   assert.equal(gp1.status, 'development');
   assert.ok(gp1.revealAt < env.clock.t, 'lists revealed');
   assert.match(gp1.date, /^\d{4}-\d{2}-\d{2}T21:00$/);
   const decks = await env.db.getCollection(`leagues/${lid}/decks`);
   assert.equal(decks.length, 8);
-  // Bruno (a player, not the deck owner) can read every list, and each one is legal.
-  env.auth.demoSwitch(byName.Bruno);
+  // Elena (a pilot, not a deck owner) can read every list, and each one is legal.
+  env.auth.demoSwitch(byName.Elena);
   for (const deck of decks) {
     assert.ok(deck.submissions['1'], `${deck.name} has a GP 1 list`);
     const list = await env.api.getDecklist(lid, deck.id, 1);
@@ -1891,9 +2420,14 @@ test('seedDemoLeague start: four joined players, eight revealed legal lists, GP 
   env.auth.demoSwitch(byName.Carla);
   const lid2 = await seedDemoLeague(env.api, env.auth, { pool: POOL }); // positional form
   assert.notEqual(lid2, lid);
-  assert.equal(env.auth.demoUsers().length, 4);
+  assert.equal(env.auth.demoUsers().length, 6);
   assert.equal(env.auth.current().displayName, 'Carla');
   assert.equal((await env.api.getLeague(lid2)).ownerUid, byName.Carla, 'the signed-in player organizes');
+  // A pilot-only demo player organizing still plays as a pilot.
+  env.auth.demoSwitch(byName.Fabio);
+  const lid3 = await seedDemoLeague({ api: env.api, auth: env.auth, pool: POOL });
+  assert.equal((await env.db.getDoc(`leagues/${lid3}/participants/${byName.Fabio}`)).isConstructor, false);
+  assert.equal((await env.db.getCollection(`leagues/${lid3}/participants`)).length, 6);
   await rejectsWith(() => seedDemoLeague({ api: env.api, auth: env.auth, pool: POOL, stage: 'finale' }), 'invalid-argument');
   await rejectsWith(
     () => seedDemoLeague({ api: env.api, auth: { current: () => null }, pool: POOL }),
@@ -1902,7 +2436,7 @@ test('seedDemoLeague start: four joined players, eight revealed legal lists, GP 
   );
 });
 
-test('seedDemoLeague midseason: GP 1 drafted, raced, confirmed and completed; GP 2 open', async () => {
+test('seedDemoLeague midseason: GP 1 drafted, three Swiss rounds, 2-0 and 2-1 results and one forfeit, completed', async () => {
   const env = setup();
   const zoe = env.as('Zoe');
   const lid = await seedDemoLeague({ api: env.api, auth: env.auth, pool: POOL, stage: 'midseason' });
@@ -1912,38 +2446,40 @@ test('seedDemoLeague midseason: GP 1 drafted, raced, confirmed and completed; GP
   assert.equal(league.currentGp, 2);
   assert.equal(await env.db.getDoc(`leagues/${lid}/participants/${zoe.uid}`), null, 'Zoe does not play');
   assert.deepEqual((await env.api.listMyLeagues()).map((l) => [l.id, l.isOwner]), [[lid, true]]);
+  const byName = Object.fromEntries(env.auth.demoUsers().map((u) => [u.displayName, u.uid]));
   const gp1 = await env.db.getDoc(`leagues/${lid}/gps/1`);
   assert.equal(gp1.status, 'completed');
-  assert.equal(gp1.orderMethod, 'dice');
-  assert.equal(gp1.final.rows.length, 4);
-  assert.deepEqual(gp1.final.rows.map((r) => r.points), [10, 6, 3, 1]);
-  const byName = Object.fromEntries(env.auth.demoUsers().map((u) => [u.displayName, u.uid]));
-  assert.deepEqual(
-    gp1.final.rows.map((r) => r.pid),
-    ['Carla', 'Anna', 'Dario', 'Bruno'].map((n) => byName[n]),
-    'deterministic results'
-  );
-  assert.ok(gp1.picks.every((p) => !p.deckId.startsWith(`${p.pid}_`)), 'demo pilots prefer other constructors decks');
-  const matches = await env.db.getCollection(`leagues/${lid}/matches`);
-  assert.equal(matches.length, 6);
-  for (const m of matches) {
+  assert.equal(gp1.picks.length, 6);
+  assert.deepEqual(Object.keys(gp1.deckByPilot).sort(), DEMO_PLAYERS.map((name) => byName[name]).sort());
+  assert.equal(gp1.final.pilots.length, 6);
+  const matches = await matchesOf(env, lid, 1);
+  assert.deepEqual(matches.map((m) => m.round), [1, 1, 1, 2, 2, 2, 3, 3, 3], 'three rounds of three matches');
+  // One forfeit: the absent pilot's match of the last round.
+  const absent = byName[DEMO_ABSENT];
+  const forfeits = matches.filter((m) => m.forfeit);
+  assert.equal(forfeits.length, 1);
+  assert.deepEqual(forfeits[0].forfeit, [absent]);
+  assert.equal(forfeits[0].round, 3);
+  assert.equal(gp1.final.pilots.find((r) => r.pid === absent).forfeits, 1);
+  // The other results: confirmed by both players, the stronger demo player wins, 2-0 and 2-1 alternately.
+  const strength = new Map(DEMO_STRENGTH.map((name, i) => [byName[name], i]));
+  const played = matches.filter((m) => !m.forfeit);
+  for (const m of played) {
     assert.equal(m.status, 'confirmed');
     assert.deepEqual(Object.keys(m.reports).sort(), [m.p1, m.p2].sort(), 'both players reported');
     assert.equal(m.adminResult, null);
+    const winner = m.g1 > m.g2 ? m.p1 : m.p2;
+    assert.ok(strength.get(winner) < strength.get(winner === m.p1 ? m.p2 : m.p1), 'the stronger wins');
   }
+  assert.deepEqual(played.map((m) => Math.min(m.g1, m.g2)), played.map((_, i) => i % 2), '2-0, 2-1, 2-0, ...');
+  const ref = refTotals(matches, [gp1]);
+  for (const row of gp1.final.pilots) assert.equal(row.points, ref.drivers[row.pid]);
   const gp2 = await env.db.getDoc(`leagues/${lid}/gps/2`);
   assert.equal(gp2.status, 'development');
   assert.match(gp2.date, /T21:00$/);
   const season = await seasonOf(env, lid);
   assert.deepEqual(season.completedGps, [1]);
-  assert.equal(pointsOf(season, byName.Carla), 10);
-  // Same seed, same dice: a second midseason league has the same draft order by name.
-  const lid2 = await seedDemoLeague({ api: env.api, auth: env.auth, pool: POOL, stage: 'midseason' });
-  const order1 = gp1.draftOrder.map((pid) => env.auth.demoUsers().find((u) => u.uid === pid).displayName);
-  const order2 = (await env.db.getDoc(`leagues/${lid2}/gps/1`)).draftOrder.map(
-    (pid) => env.auth.demoUsers().find((u) => u.uid === pid).displayName
-  );
-  assert.deepEqual(order2, order1);
+  assert.equal(pointsOf(season, byName.Carla), ref.drivers[byName.Carla]);
 });
 
 test('seedDemoLeague restores the signed-in user when seeding fails', async () => {

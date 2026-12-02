@@ -1,6 +1,7 @@
 // Decks: delivery (GP 1) and development (GP >= 2) of one's own decks, the organizer's tools for managed
 // participants, every deck of the league with its status for the current GP, and the deck page with the list
-// versions (public receipts), the changes between GPs, the deck's results and the organizer's withdraw control.
+// versions (public receipts), the changes between GPs, who drove it in every GP (and the decks it met), its results
+// and the organizer's withdraw control.
 // A deck's Moxfield link belongs to each list version: it is shown only from a list the viewer can read.
 import { html, useEffect, useMemo, useState } from '../ui/preact.js';
 import {
@@ -14,11 +15,10 @@ import {
   ErrorBox,
   Fingerprint,
   Loading,
-  Position,
   Segmented,
   confirmDialog,
 } from '../ui/components.js';
-import { PlayerChip } from '../ui/chips.js';
+import { DeckChip, PlayerChip } from '../ui/chips.js';
 import { CopyListButton, DecklistView, DeckSummary, DiffView, ManaCurve } from '../ui/decklist-view.js';
 import {
   href,
@@ -31,14 +31,16 @@ import {
   usePool,
   useRoute,
   useStore,
+  scrollToId,
 } from '../ui/hooks.js';
 import { Icon } from '../ui/icons.js';
 import { formatDateTime, plural } from '../ui/format.js';
-import { canSubmitLists, effectiveVersion } from '../logic/phases.js';
+import { canSubmitLists, effectiveVersion, withdrawnListsReason } from '../logic/phases.js';
 import { diffDecklists } from '../logic/changes.js';
 import { serializeDecklist } from '../logic/decklist.js';
 import { fingerprintDecklist } from '../logic/hash.js';
-import { listProgress } from '../ui/derive.js';
+import { forfeitOf, hasResult } from '../logic/results.js';
+import { listProgress, pilotRounds } from '../ui/derive.js';
 import { DeckEditor, lateDeckReason, moxfieldLinkOf } from './deck-editor.js';
 
 const SECTION_TITLE = 'text-transform:uppercase;letter-spacing:.06em';
@@ -87,12 +89,24 @@ function submitterText(ctx, deck, sub) {
 }
 
 /**
+ * Why a withdrawn participant (not an organizer) can no longer change their decks (REGOLAMENTO «Ritiri»: their
+ * decks keep racing with the last list delivered; api.saveDecklist refuses them), or null.
+ */
+function withdrawnReason(ctx) {
+  if (ctx.isAdmin || !ctx.me || ctx.me.active !== false) return null;
+  return withdrawnListsReason();
+}
+
+/**
  * The editor button for a deck slot (owner or organizer): label/icon, or only the reason why the list is locked.
  * Once locked, the list and its Moxfield link stay as delivered: only the name can still change (organizers, or
- * anyone before the GP 1 reveal). A non-organizer is never offered a delivery the API would refuse (late deck).
+ * anyone before the GP 1 reveal). A non-organizer is never offered a delivery the API would refuse (late deck,
+ * withdrawn owner: their decks are read-only).
  * @returns {{ ok: boolean, label: string|null, icon: string|null, primary: boolean, reason: string|null }}
  */
 function editAction(ctx, deck) {
+  const withdrawn = withdrawnReason(ctx);
+  if (withdrawn) return { ok: false, label: null, icon: null, primary: false, reason: withdrawn };
   const gpNumber = ctx.league.currentGp;
   const submit = canSubmitLists({ league: ctx.league, gp: ctx.currentGp, now: ctx.now, isAdmin: ctx.isAdmin });
   // A missing slot after the GP 1 reveal gets the "new deck" reason, not the generic "lists are closed" one.
@@ -107,15 +121,12 @@ function editAction(ctx, deck) {
   return { ok: false, label: 'Rinomina', icon: 'edit', primary: false, reason };
 }
 
-/** Who is piloting the deck in a GP still running (draft or race), or null. */
+/** Who is driving the deck in the GP being raced, or null. */
 function currentPilot(ctx, deckId) {
   for (const gp of ctx.gps) {
-    if (gp.status !== 'draft' && gp.status !== 'racing') continue;
-    const byPilot = gp.deckByPilot || {};
-    const frozen = Object.keys(byPilot).find((pid) => byPilot[pid] === deckId);
-    if (frozen) return { gp, pid: frozen };
-    const pick = (gp.picks || []).find((p) => p && p.deckId === deckId);
-    if (pick) return { gp, pid: pick.pid };
+    if (gp.status !== 'racing') continue;
+    const pid = ctx.pilotOfDeck(gp.number, deckId);
+    if (pid) return { gp, pid };
   }
   return null;
 }
@@ -176,8 +187,8 @@ function PhaseIntro() {
   const statusText =
     {
       development: 'Il draft comincia quando l’organizzatore lo avvia; da ora le liste può correggerle solo un organizzatore.',
-      draft: 'Il draft è in corso: ogni pilota giocherà il mazzo scelto esattamente come pubblicato, sideboard compresa.',
-      racing: 'La gara è in corso: ogni pilota gioca il mazzo scelto esattamente come pubblicato, sideboard compresa.',
+      draft: 'Draft in corso: ogni pilota sceglie il mazzo da guidare.',
+      racing: 'La gara è in corso: ogni pilota gioca il mazzo che ha scelto esattamente come pubblicato, sideboard compresa.',
       completed: 'Il GP è concluso.',
     }[gp.status] || '';
   return html`<${Card} title=${`Liste del GP ${n} pubbliche`} icon="eye" tone="accent">
@@ -304,12 +315,23 @@ function MyDecksCard({ lists, pool, onEdit }) {
   </${Card}>`;
 }
 
-/** Organizer section: decks of managed participants (plus the constructor asked for with ?owner=). */
+const MANAGED_DECKS_ID = 'mazzi-gestiti';
+
+/**
+ * Organizer section: decks of managed participants, plus the constructor asked for with ?owner= (also one with an
+ * own account: the organizer adds their late decks and delivers the lists, REGOLAMENTO «Mazzi consegnati in
+ * ritardo»).
+ */
 function ManagedDecksCard({ lists, pool, onEdit, requestedOwner }) {
   const ctx = useLeague();
   const [picked, setPicked] = useState(requestedOwner);
   useEffect(() => {
-    if (requestedOwner) setPicked(requestedOwner);
+    if (!requestedOwner) return undefined;
+    setPicked(requestedOwner);
+    // Bring the card into view, also when reached from a link further down this page (a deck still to be created).
+    // Deferred: on a route change the page first scrolls to the top (Routes in app.js runs its effect after ours).
+    const timer = setTimeout(() => scrollToId(MANAGED_DECKS_ID), 0);
+    return () => clearTimeout(timer);
   }, [requestedOwner]);
   const options = ctx.participants.filter(
     (p) =>
@@ -319,34 +341,41 @@ function ManagedDecksCard({ lists, pool, onEdit, requestedOwner }) {
   );
   const selected = options.some((p) => p.id === picked) ? picked : options.length ? options[0].id : null;
   if (!selected) return null;
-  return html`<${Card} title="Mazzi dei partecipanti gestiti" icon="users" tone=${requestedOwner ? 'highlight' : undefined}>
-    <div class="stack">
-      <p class="small muted mb-0">
-        Consegni tu i mazzi di chi gioca senza account, con le stesse regole. Come organizzatore puoi correggere le liste anche dopo la
-        pubblicazione, finché non parte il draft.
-      </p>
-      ${options.length > 1
-        ? html`<${Segmented}
-            label="Partecipante"
-            value=${selected}
-            options=${options.map((p) => ({ value: p.id, label: p.active === false ? `${p.displayName} (ritirato)` : p.displayName }))}
-            onChange=${setPicked}
-          />`
-        : html`<div><${PlayerChip} pid=${selected} avatar /></div>`}
-      <div class="grid-2">
-        ${slotsFor(ctx, selected).map(
-          (slot) => html`<${DeckSlotCard}
-            key=${deckIdOf(selected, slot)}
-            ownerId=${selected}
-            slot=${slot}
-            entry=${lists[deckIdOf(selected, slot)]}
-            pool=${pool}
-            onEdit=${onEdit}
-          />`
-        )}
+  const owner = ctx.participantsById[selected];
+  const managed = !!owner && owner.managed === true;
+  const name = ctx.nameOf(selected);
+  const intro = managed
+    ? 'Consegni tu i mazzi di chi gioca senza account, con le stesse regole.'
+    : `${name} ha un suo account e di norma consegna da sé i suoi mazzi. Se è in ritardo, puoi aggiungere tu un mazzo e consegnarne la lista: dopo la pubblicazione delle liste del GP 1 può farlo solo un organizzatore.`;
+  return html`<div id=${MANAGED_DECKS_ID} style="scroll-margin-top:72px">
+    <${Card} title=${managed ? 'Mazzi dei partecipanti gestiti' : `Mazzi di ${name}`} icon="users" tone=${requestedOwner ? 'highlight' : undefined}>
+      <div class="stack">
+        <p class="small muted mb-0">
+          ${`${intro} Come organizzatore puoi correggere le liste anche dopo la pubblicazione, finché non parte la gara.`}
+        </p>
+        ${options.length > 1
+          ? html`<${Segmented}
+              label="Partecipante"
+              value=${selected}
+              options=${options.map((p) => ({ value: p.id, label: p.active === false ? `${p.displayName} (ritirato)` : p.displayName }))}
+              onChange=${setPicked}
+            />`
+          : html`<div><${PlayerChip} pid=${selected} avatar /></div>`}
+        <div class="grid-2">
+          ${slotsFor(ctx, selected).map(
+            (slot) => html`<${DeckSlotCard}
+              key=${deckIdOf(selected, slot)}
+              ownerId=${selected}
+              slot=${slot}
+              entry=${lists[deckIdOf(selected, slot)]}
+              pool=${pool}
+              onEdit=${onEdit}
+            />`
+          )}
+        </div>
       </div>
-    </div>
-  </${Card}>`;
+    </${Card}>
+  </div>`;
 }
 
 /* ---------------------------------------------------------------- all decks */
@@ -435,6 +464,12 @@ function OwnerGroup({ group, lists, pool }) {
   const ctx = useLeague();
   const started = !!ctx.season && ctx.season.completedGps.length > 0;
   const row = started ? (ctx.season.constructors || []).find((r) => r.pid === group.pid) : null;
+  // Organizers create the missing decks of another constructor (late decks included); their own are in «I miei
+  // mazzi».
+  const createHref =
+    ctx.isAdmin && ctx.league.status === 'active' && group.pid !== ctx.myPid
+      ? href('l', ctx.lid, 'mazzi', { owner: group.pid })
+      : null;
   return html`<section class="stack-sm">
     <div class="row-between">
       <${PlayerChip} pid=${group.pid} avatar />
@@ -442,11 +477,20 @@ function OwnerGroup({ group, lists, pool }) {
     </div>
     <div class="grid-auto">
       ${group.decks.map((d) => html`<${DeckTile} key=${d.id} deck=${d} entry=${lists[d.id]} pool=${pool} />`)}
-      ${group.missing.map(
-        (slot) => html`<div key=${`missing-${slot}`} class="card card-flat deck-card" style=${teamStyle(ctx, group.pid)}>
-          <div class="tiny muted strong" style=${SECTION_TITLE}>Mazzo ${slot}</div>
-          <span class="muted">Non ancora creato</span>
-        </div>`
+      ${group.missing.map((slot) =>
+        createHref
+          ? html`<a key=${`missing-${slot}`} class="card card-flat deck-card" href=${createHref} style=${teamStyle(ctx, group.pid)}>
+              <div class="row-between" style="align-items:flex-start;flex-wrap:nowrap">
+                <div class="tiny muted strong" style=${SECTION_TITLE}>Mazzo ${slot}</div>
+                <${Icon} name="chevron-right" />
+              </div>
+              <span class="muted">Non ancora creato</span>
+              <span class="row small strong"><${Icon} name="plus" size=${16} />Crea il mazzo</span>
+            </a>`
+          : html`<div key=${`missing-${slot}`} class="card card-flat deck-card" style=${teamStyle(ctx, group.pid)}>
+              <div class="tiny muted strong" style=${SECTION_TITLE}>Mazzo ${slot}</div>
+              <span class="muted">Non ancora creato</span>
+            </div>`
       )}
     </div>
   </section>`;
@@ -500,7 +544,7 @@ export function DecksView() {
     ${me &&
     !me.isConstructor &&
     html`<${Alert} tone="info" icon="users" title="Partecipi come solo pilota">
-      <p>Non consegni mazzi: a ogni GP scegli nel draft quello da pilotare. Qui puoi studiarli tutti.</p>
+      <p>Non consegni mazzi: a ogni GP scegli nel draft quello da guidare. Qui puoi studiarli tutti.</p>
     </${Alert}>`}
     ${requestedOwner ? null : managed}
     <${AllDecksCard} lists=${lists} pool=${pool} error=${error} onRetry=${reload} />
@@ -632,21 +676,26 @@ function PerformanceCard({ deck }) {
   const completed = (ctx.season && ctx.season.completedGps) || [];
   const running = currentPilot(ctx, deck.id);
   const runningVersion = running ? effectiveVersion(deck, running.gp.number) : null;
+  const finalRow = (n) => {
+    const final = ctx.gpByNumber[n]?.final;
+    return final && Array.isArray(final.decks) ? final.decks.find((r) => r.deckId === deck.id) || null : null;
+  };
   return html`<${Card}
     title="Rendimento"
     icon="trophy"
-    actions=${completed.length > 0 && html`<${Badge} tone="outline">${plural((stats && stats.points) || 0, 'punto', 'punti')}</${Badge}>`}
+    actions=${completed.length > 0 &&
+    html`<${Badge} tone="outline">${`${plural((stats && stats.points) || 0, 'punto', 'punti')} · ${(stats && stats.matchWins) || 0}-${(stats && stats.matchLosses) || 0}`}</${Badge}>`}
   >
     <div class="stack">
       ${running &&
       html`<${Alert}
         tone="info"
-        icon=${running.gp.status === 'racing' ? 'flag' : 'dice'}
-        title=${running.gp.status === 'racing' ? `In gara nel GP ${running.gp.number}` : `Scelto nel draft del GP ${running.gp.number}`}
+        icon="flag"
+        title=${`In gara nel GP ${running.gp.number}`}
         actions=${html`<${Button} size="sm" icon="chevron-right" href=${href('l', ctx.lid, 'gp', running.gp.number)}>Apri il GP</${Button}>`}
       >
         <div class="row">
-          <span>Lo pilota</span>
+          <span>Lo guida</span>
           <${PlayerChip} pid=${running.pid} />
           ${runningVersion != null && html`<span class="muted">${`con la lista del GP ${runningVersion}`}</span>`}
         </div>
@@ -656,29 +705,73 @@ function PerformanceCard({ deck }) {
         : html`<div class="table-wrap">
             <table class="table">
               <thead>
-                <tr><th>GP</th><th>Pilota</th><th class="center">Pos.</th><th class="num">Punti</th></tr>
+                <tr><th>GP</th><th>Pilota</th><th class="center" title="Match vinti e persi">V-S</th><th class="num">Punti</th></tr>
               </thead>
               <tbody>
                 ${completed.map((n) => {
                   const g = stats && stats.perGp ? stats.perGp[n] || stats.perGp[String(n)] : null;
+                  const row = finalRow(n);
                   const gpLink = html`<a href=${href('l', ctx.lid, 'gp', n)}>GP ${n}</a>`;
                   if (!g) {
                     return html`<tr key=${n}>
                       <td>${gpLink}</td>
-                      <td colspan="3" class="small muted">Non scelto da nessun pilota: 0 punti</td>
+                      <td colspan="3" class="small muted">Non corre in questo GP: 0 punti</td>
                     </tr>`;
                   }
                   return html`<tr key=${n} class=${g.pilotId === ctx.myPid ? 'is-me' : ''}>
                     <td>${gpLink}</td>
                     <td><${PlayerChip} pid=${g.pilotId} /></td>
-                    <td class="center"><${Position} n=${g.position} /></td>
+                    <td class="center num">${row ? `${row.matchWins}-${row.matchLosses}` : '—'}</td>
                     <td class="num"><span class="points">${g.points}</span></td>
                   </tr>`;
                 })}
               </tbody>
             </table>
           </div>`}
-      <p class="tiny muted mb-0">I punti di un mazzo vanno al suo costruttore nel campionato costruttori, chiunque l’abbia pilotato.</p>
+      <p class="tiny muted mb-0">I punti di un mazzo vanno al suo costruttore nel campionato costruttori, chiunque l’abbia guidato.</p>
+    </div>
+  </${Card}>`;
+}
+
+/** "vinto 2–1", "perso a tavolino"… for the deck driven by `pid` in `match`, or null without a result. */
+function deckResultText(match, pid) {
+  if (!match || match.planned || !hasResult(match) || match.status === 'disputed') return null;
+  const absent = forfeitOf(match);
+  if (absent.length) return absent.includes(pid) ? 'perso a tavolino' : 'vinto a tavolino';
+  const mine = pid === match.p1 ? match.g1 : match.g2;
+  const theirs = pid === match.p1 ? match.g2 : match.g1;
+  return `${mine > theirs ? 'vinto' : 'perso'} ${mine}–${theirs}`;
+}
+
+/** «Chi l’ha guidato»: in every GP from its draft on, who drove the deck and the decks it met, round by round. */
+function DeckDriversCard({ deck }) {
+  const ctx = useLeague();
+  const gps = ctx.gps.filter((g) => g.status !== 'development');
+  if (!gps.length) return null;
+  return html`<${Card} title="Chi l’ha guidato" icon="flag">
+    <div class="stack-sm">
+      ${gps.map((g) => {
+        const n = g.number;
+        const pilot = ctx.pilotOfDeck(n, deck.id);
+        if (!pilot) {
+          return html`<div key=${n} class="row" style="padding:6px 0;border-bottom:1px solid var(--border)">
+            <strong>GP ${n}</strong><span class="small muted">${g.status === 'draft' ? 'non ancora scelto' : 'nessuno l’ha scelto: niente punti'}</span>
+          </div>`;
+        }
+        return html`<div key=${n} class="stack-sm" style="gap:4px;padding:6px 0;border-bottom:1px solid var(--border)">
+          <div class="row"><strong>GP ${n}</strong><span class="small muted">lo guida</span><${PlayerChip} pid=${pilot} /></div>
+          ${pilotRounds(ctx, n, pilot).map((r) => {
+            if (r.bye) return html`<div key=${r.round} class="small muted">Turno ${r.round}: riposa</div>`;
+            const result = deckResultText(r.match, pilot);
+            return html`<div key=${r.round} class="row small" style="gap:6px">
+              <span class="muted">Turno ${r.round}: contro</span>
+              ${r.oppDeckId ? html`<${DeckChip} deckId=${r.oppDeckId} />` : html`<span>${ctx.nameOf(r.opponent)}</span>`}
+              <span class="tiny muted">guidato da ${ctx.nameOf(r.opponent)}</span>
+              ${result && html`<${Badge} tone=${result.startsWith('vinto') ? 'ok' : 'neutral'}>${result}</${Badge}>`}
+            </div>`;
+          })}
+        </div>`;
+      })}
     </div>
   </${Card}>`;
 }
@@ -696,31 +789,23 @@ function DeckNotFound() {
   </${Card}>`;
 }
 
-/** Organizer control on the deck page: withdraw the deck from the drafts, or put it back in. */
+/** Organizer control on the deck page: withdraw the deck from the next drafts, or put it back in. */
 function DeckActiveButton({ deck }) {
   const ctx = useLeague();
   const { api } = useStore();
   const [run, busy] = useAction();
   const withdrawn = deck.active === false;
   const name = deck.name || 'Mazzo senza nome';
-  // A «Solo pilota» does not build: their decks stay out of the draft (Gestione can make them a constructor again).
+
+  // A «Solo pilota» does not build: their decks stay withdrawn (Gestione can make them a constructor again).
   if (withdrawn && ctx.participantsById[deck.ownerId]?.isConstructor !== true) {
     return html`<span class="small muted">Ritirato: ${ctx.nameOf(deck.ownerId)} è solo pilota (si cambia da Gestione).</span>`;
   }
   const toggle = async () => {
     if (busy) return;
-    let message = 'Potrà di nuovo essere scelto nel draft, se ha una lista per quel GP.';
-    if (!withdrawn) {
-      const parts = ['Non potrà più essere scelto nei draft. Le liste, i risultati e i punti già fatti restano.'];
-      const running = currentPilot(ctx, deck.id);
-      if (running) {
-        const who = ctx.nameOf(running.pid);
-        parts.push(`Attenzione: nel GP ${running.gp.number} l’ha già scelto ${who}, che lo pilota comunque fino alla fine di questo GP.`);
-      } else if (ctx.currentGp && ctx.currentGp.status === 'draft') {
-        parts.push(`Il draft del GP ${ctx.currentGp.number} è in corso: da adesso il mazzo non si potrà più scegliere.`);
-      }
-      message = parts.join(' ');
-    }
+    const message = withdrawn
+      ? 'Torna tra i mazzi della sua scuderia e si potrà scegliere nei prossimi draft.'
+      : 'Non si potrà più scegliere nei prossimi draft, quindi non farà punti. Le liste restano.';
     const ok = await confirmDialog({
       title: withdrawn ? `Rimettere in gara «${name}»?` : `Ritirare «${name}»?`,
       message,
@@ -838,6 +923,7 @@ function DeckPage({ deck, query }) {
     ${note && html`<${Alert} tone="info"><p>${note}</p></${Alert}>`}
     ${versions.length > 0 && html`<${VersionsCard} deck=${deck} versions=${versions} selected=${selected} />`}
     ${content}
+    <${DeckDriversCard} deck=${deck} />
     <${PerformanceCard} deck=${deck} />
     ${editing && html`<${DeckEditor} ownerId=${deck.ownerId} slot=${deck.slot} onClose=${() => setEditing(false)} />`}
   </div>`;

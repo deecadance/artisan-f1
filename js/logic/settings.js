@@ -1,16 +1,17 @@
-// League settings: defaults, tolerant normalization and the points table of a GP.
+// League settings: defaults and tolerant normalization, match points included.
 // Pure module: no DOM, no network, no clock, inputs are never mutated.
 
 /**
  * @typedef {Object} Settings
  * @property {number} gpCount              Grand Prix in a season.
  * @property {number} decksPerConstructor  Decks every constructor delivers.
+ * @property {number} roundsPerGp          Swiss rounds of every GP.
  * @property {number} minMain              Minimum main deck size.
  * @property {number} maxSide              Maximum sideboard size.
  * @property {number} maxCopies            Maximum copies of a card (basic lands exempt).
  * @property {number} maxChanges           Maximum changes per deck between two GPs.
  * @property {string[]} sets               Set codes of the card pool (lowercase).
- * @property {Object<string, number[]>} pointsByPilots  Points by GP position, keyed by number of pilots (string).
+ * @property {number[]} matchPoints        Points of a match won 2-0, won 2-1, lost 1-2, lost 0-2.
  */
 
 /**
@@ -28,34 +29,37 @@ function deepFreeze(value) {
 }
 
 /**
- * Default league settings, deep-frozen. They follow the rulebook: four GPs, two decks per constructor,
- * Artisan on Duskmourn / Aetherdrift / Edge of Eternities, 60 + 15 cards, 4 copies, 5 changes per deck
- * between GPs, points 10-6-3 (3 pilots), 10-6-3-1 (4 pilots), 10-6-3-1-0 (5 pilots).
+ * Default league settings, deep-frozen. They follow the rulebook: four GPs, two decks per constructor, three rounds
+ * per GP, Artisan on Duskmourn / Aetherdrift / Edge of Eternities, 60 + 15 cards, 4 copies, 5 changes per deck
+ * between GPs, match points 3 (won 2-0), 2 (won 2-1), 1 (lost 1-2), 0 (lost 0-2).
  * @type {Readonly<Settings>}
  */
 export const DEFAULT_SETTINGS = deepFreeze({
   gpCount: 4,
   decksPerConstructor: 2,
+  roundsPerGp: 3,
   minMain: 60,
   maxSide: 15,
   maxCopies: 4,
   maxChanges: 5,
   sets: ['dsk', 'dft', 'eoe'],
-  pointsByPilots: { '3': [10, 6, 3], '4': [10, 6, 3, 1], '5': [10, 6, 3, 1, 0] },
+  matchPoints: [3, 2, 1, 0],
 });
+
+// Match points: 4 integers (won 2-0, won 2-1, lost 1-2, lost 0-2), each 0..MAX_MATCH_POINTS, non-increasing.
+const MAX_MATCH_POINTS = 1000;
 
 // Integer settings and their minimum accepted value (anything lower falls back to the default).
 const INTEGER_FIELDS = Object.freeze({
   gpCount: 1,
   decksPerConstructor: 1,
+  roundsPerGp: 1,
   minMain: 1,
   maxSide: 0,
   maxCopies: 1,
   maxChanges: 0,
 });
 
-// Points tables are accepted for 1..MAX_TABLE_PILOTS pilots.
-const MAX_TABLE_PILOTS = 64;
 const SET_CODE = /^[a-z0-9]{2,8}$/;
 const POINTS_TOKEN = /^\d+(\.\d+)?$/;
 
@@ -90,62 +94,36 @@ function normalizeSets(value) {
 }
 
 /**
- * Parses a points table from an array of numbers/numeric strings or a string such as "10-6-3-1" or
- * "10, 6, 3, 1". Returns null when any entry is not a non-negative number.
+ * Match points from an array of numbers / numeric strings or a string such as "3-2-1-0" or "3, 2, 1, 0":
+ * exactly 4 integers (won 2-0, won 2-1, lost 1-2, lost 0-2), each from 0 to 1000, non-increasing. Anything else
+ * gives a fresh copy of the default [3, 2, 1, 0].
  * @param {unknown} value
- * @returns {number[] | null}
+ * @returns {number[]}
  */
-function parsePointsTable(value) {
+export function normalizeMatchPoints(value) {
   let items = null;
   if (Array.isArray(value)) items = value;
   else if (typeof value === 'string') items = value.split(/[\s,;\/–—-]+/).filter(Boolean);
-  if (!items || items.length === 0) return null;
+  const fallback = () => [...DEFAULT_SETTINGS.matchPoints];
+  if (!items || items.length !== 4) return fallback();
   const out = [];
   for (const item of items) {
     let n = NaN;
     if (typeof item === 'number') n = item;
     else if (typeof item === 'string' && POINTS_TOKEN.test(item.trim())) n = Number(item.trim());
-    if (!Number.isFinite(n) || n < 0) return null;
+    if (!Number.isInteger(n) || n < 0 || n > MAX_MATCH_POINTS) return fallback();
+    if (out.length > 0 && n > out[out.length - 1]) return fallback();
     out.push(n);
   }
   return out;
 }
 
 /**
- * Truncates or pads (with 0) a points table to the given length.
- * @param {number[]} table
- * @param {number} length
- * @returns {number[]}
- */
-function fitTable(table, length) {
-  return Array.from({ length }, (_, i) => (i < table.length ? table[i] : 0));
-}
-
-/**
- * Default tables merged with the valid tables of `value` (keys = number of pilots, as strings).
- * @param {unknown} value
- * @returns {Object<string, number[]>}
- */
-function normalizePointsByPilots(value) {
-  const out = {};
-  for (const [key, table] of Object.entries(DEFAULT_SETTINGS.pointsByPilots)) out[key] = [...table];
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
-  for (const [rawKey, rawTable] of Object.entries(value)) {
-    const n = Number(String(rawKey).trim());
-    if (!Number.isInteger(n) || n < 1 || n > MAX_TABLE_PILOTS) continue;
-    const table = parsePointsTable(rawTable);
-    if (table) out[String(n)] = fitTable(table, n);
-  }
-  return out;
-}
-
-/**
- * Returns complete, well-typed settings from a partial or loosely typed object (e.g. form values).
- * Missing or invalid values fall back to DEFAULT_SETTINGS; numeric strings are coerced ("4" → 4);
- * `sets` accepts an array or a comma/space separated string; `pointsByPilots` keeps string keys
- * ("4"), accepts tables as arrays or strings ("10-6-3-1"), fits each table to its number of pilots and
- * is merged over the default tables (invalid tables are ignored). Unknown fields are dropped.
- * The result is a new, unfrozen object.
+ * Returns complete, well-typed settings from a partial or loosely typed object (e.g. form values or a stored
+ * league). Missing or invalid values fall back to DEFAULT_SETTINGS; numeric strings are coerced ("4" → 4);
+ * `sets` accepts an array or a comma/space separated string; `matchPoints` as in normalizeMatchPoints (leagues
+ * created before match points get the default). Unknown fields are dropped, among them the GP points tables
+ * (`pointsByPilots`) that leagues of the previous format may still store. The result is a new, unfrozen object.
  * @param {Partial<Settings> | null | undefined} partial
  * @returns {Settings}
  */
@@ -157,21 +135,6 @@ export function normalizeSettings(partial) {
     out[field] = Number.isInteger(n) && n >= min ? n : DEFAULT_SETTINGS[field];
   }
   out.sets = normalizeSets(src.sets);
-  out.pointsByPilots = normalizePointsByPilots(src.pointsByPilots);
+  out.matchPoints = normalizeMatchPoints(src.matchPoints);
   return out;
-}
-
-/**
- * Points by GP position for a race with `nPilots` pilots: `settings.pointsByPilots[nPilots]` when
- * defined, otherwise the 4-pilot table truncated or padded with 0. Always `nPilots` long
- * (empty for fewer than one pilot).
- * @param {number} nPilots
- * @param {Partial<Settings>} [settings]
- * @returns {number[]}
- */
-export function pointsTableFor(nPilots, settings = DEFAULT_SETTINGS) {
-  const n = Number(nPilots);
-  if (!Number.isInteger(n) || n < 1) return [];
-  const tables = normalizeSettings(settings).pointsByPilots;
-  return fitTable(tables[String(n)] || tables['4'], n);
 }

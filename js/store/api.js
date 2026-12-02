@@ -11,23 +11,32 @@
 //
 // Writes touch exactly the documents and fields listed in the §6 table, because firestore.rules only allows
 // those. Documents never store an `id` field: the id always comes from the path (both adapters add it on read).
-// Sentinels never go inside arrays: picks[].at, tiebreaks[].at and penalties[].at are numbers from now().
+// Sentinels never go inside arrays: penalties[].at is a number from now().
+//
+// Season format (REGOLAMENTO.md): at every GP the pilots draft the decks (draft.js: the last in the standings picks
+// first, never a deck they drove in an earlier GP while they have others), then race Swiss rounds (swiss.js), each
+// paired by an organizer once the previous one is over; results are match points (scoring.js), a bye is a 2-0 win
+// and a pilot who leaves the evening loses by forfeit and is paired no more.
 
 import { loadPool } from '../logic/cards.js';
-import { parseDecklist, resolveDecklist } from '../logic/decklist.js';
+import { cardEntries, parseDecklist, resolveDecklist } from '../logic/decklist.js';
 import { validateDeck } from '../logic/validate.js';
 import { checkChanges, diffDecklists } from '../logic/changes.js';
 import { fingerprintDecklist } from '../logic/hash.js';
-import { canSubmitLists, effectiveVersion, isRevealed, newGpDoc } from '../logic/phases.js';
-import { buildMatches } from '../logic/schedule.js';
-import { adminSetResult as applyAdminResult, applyReport, clearResult as applyClearResult, hasResult } from '../logic/results.js';
-import { computeGpStandings } from '../logic/gpStandings.js';
-import { computeSeason } from '../logic/season.js';
+import { canSubmitLists, effectiveVersion, isRevealed, newGpDoc, withdrawnListsReason } from '../logic/phases.js';
+import {
+  adminSetResult as applyAdminResult,
+  applyForfeit,
+  applyReport,
+  clearResult as applyClearResult,
+  forfeitOf,
+  isValidScore,
+} from '../logic/results.js';
 import {
   applyPick,
   currentPicker,
   deckByPilotFromPicks,
-  defaultRng,
+  drivenByPilot,
   eligiblePilots,
   isDraftComplete,
   rollDiceOrder,
@@ -35,8 +44,10 @@ import {
   undoLastPick as applyUndoLastPick,
   validatePick,
 } from '../logic/draft.js';
-import { normalizeSettings, pointsTableFor } from '../logic/settings.js';
-import { SERVER_TIME, arrayUnion, timestamp } from './sentinels.js';
+import { pairRound, roundsPaired } from '../logic/swiss.js';
+import { computeGpResults, computeSeasonStandings } from '../logic/scoring.js';
+import { normalizeSettings } from '../logic/settings.js';
+import { SERVER_TIME, arrayUnion, deleteField, timestamp } from './sentinels.js';
 
 /** Characters of invite codes: no ambiguous I, O, 0, 1. */
 export const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -50,20 +61,21 @@ const MAX_LEAGUE_NAME = 60;
 const MAX_PERSON_NAME = 40;
 const MAX_DECK_NAME = 60;
 const MAX_LIST_TEXT = 20000;
-const MAX_NOTE = 200;
 const MAX_REASON = 300;
 // Firestore allows 500 writes per batch, but the security rules may make at most 20 document reads per batch
 // (counted per write). Every delete and every match create reads the league document once, so batches of
 // such writes stay at 19.
 const RULE_CHECKED_BATCH = 19;
-// Match creates are the heaviest writes for the rules (about 120 expressions each; Firestore allows 1,000 per request).
+// Match creates are the heaviest writes for the rules (about 140 expressions each; Firestore allows 1,000 per request).
 const MATCH_BATCH = 4;
 const MOXFIELD_URL = /^(?:https?:\/\/)?(?:www\.)?moxfield\.com\/decks\/([A-Za-z0-9_-]+)\/?(?:[?#].*)?$/i;
 const GP_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/;
-const ORDER_METHODS = ['dice', 'standings', 'manual'];
 // Salt of a list fingerprint: 16 random bytes as lower-case hex (firestore.rules checks the same pattern).
 const SALT_BYTES = 16;
 const SALT_PATTERN = /^[0-9a-f]{32}$/;
+// How the pick order of a draft was made: d20 rolls, the reverse standings, or by hand (organizer).
+const ORDER_METHODS = ['dice', 'standings', 'manual'];
+const FORFEITED = 'Questa partita è stata decisa a tavolino: solo un organizzatore può cambiarne il risultato.';
 
 /**
  * Error with an Italian message and a Firestore-style code.
@@ -77,6 +89,16 @@ function apiError(code, message, extra) {
   err.code = code;
   if (extra) Object.assign(err, extra);
   return err;
+}
+
+/**
+ * Uniform float in [0, 1) from `crypto.getRandomValues` (the default rng of invite codes).
+ * @returns {number}
+ */
+function defaultRng() {
+  const buf = new Uint32Array(1);
+  globalThis.crypto.getRandomValues(buf);
+  return buf[0] / 4294967296;
 }
 
 /**
@@ -166,6 +188,19 @@ function mergeEntries(entries) {
 }
 
 /**
+ * A stored decklist whose `main` and `side` keep only the well-formed entries (isCardEntry), as `{ name, qty }`
+ * (`[]` when not a list); the other fields are kept. Lists saved by the app come back unchanged. When a list written outside the
+ * app loses entries that counted in its fingerprint (canonicalText), the fingerprint recomputed from what is
+ * returned no longer matches the receipt.
+ * @param {object} list
+ * @returns {object}
+ */
+function withCardEntries(list) {
+  const clean = (entries) => cardEntries(entries).map(({ name, qty }) => ({ name, qty }));
+  return { ...list, main: clean(list.main), side: clean(list.side) };
+}
+
+/**
  * Copy of a document without its `id` (ids live in the path).
  * @param {object} doc
  * @returns {object}
@@ -207,6 +242,73 @@ function joinNames(names) {
  */
 function beforeSeasonStart(league, gp1, now) {
   return league.currentGp === 1 && !!gp1 && gp1.status === 'development' && !isRevealed(gp1, now);
+}
+
+/**
+ * True when the match has its final result: a forfeit, or confirmed with a valid score.
+ * @param {object} match
+ * @returns {boolean}
+ */
+function isSettled(match) {
+  return forfeitOf(match).length > 0 || (match.status === 'confirmed' && isValidScore(match.g1, match.g2));
+}
+
+/**
+ * Matches by round, then table.
+ * @param {object} a
+ * @param {object} b
+ * @returns {number}
+ */
+function byRoundAndTable(a, b) {
+  const ta = String(a.table);
+  const tb = String(b.table);
+  return Number(a.round) - Number(b.round) || (ta < tb ? -1 : ta > tb ? 1 : 0);
+}
+
+/**
+ * Italian explanation of why a GP cannot be completed yet: the matches without a result, with a result still to
+ * confirm and with a disputed result (singular/plural forms, each match as "Anna–Bruno al turno 2").
+ * @param {number} number
+ * @param {{ pending: object[], reported: object[], disputed: object[] }} open
+ * @param {(pid: string) => string} nameOf
+ * @returns {string}
+ */
+function unfinishedMessage(head, { pending, reported, disputed }, nameOf) {
+  const label = (m) => `${nameOf(m.p1)}–${nameOf(m.p2)} al turno ${m.round}`;
+  const labels = (list) => joinNames(list.map(label));
+  const parts = [];
+  if (pending.length === 1) parts.push(`manca il risultato di ${label(pending[0])}`);
+  else if (pending.length > 1) parts.push(`mancano i risultati di ${pending.length} partite (${labels(pending)})`);
+  if (reported.length === 1) parts.push(`il risultato di ${label(reported[0])} è ancora da confermare`);
+  else if (reported.length > 1) {
+    parts.push(`${reported.length} risultati sono ancora da confermare (${labels(reported)})`);
+  }
+  if (disputed.length === 1) parts.push(`il risultato di ${label(disputed[0])} è contestato`);
+  else if (disputed.length > 1) parts.push(`${disputed.length} risultati sono contestati (${labels(disputed)})`);
+  return `${head}: ${parts.join('; ')}. Ogni partita deve avere un risultato confermato o una sconfitta a tavolino.`;
+}
+
+/**
+ * Checks the d20 rolls of a draft order: null, or `{ [pid]: number[] }` with only pilots of the order and every
+ * roll an integer 1..20. Returns a copy.
+ * @param {unknown} dice
+ * @param {string[]} order
+ * @returns {Object<string, number[]> | null}
+ */
+function checkDice(dice, order) {
+  if (dice === undefined || dice === null) return null;
+  if (typeof dice !== 'object' || Array.isArray(dice)) throw apiError('invalid-argument', 'Tiri di dado non validi.');
+  const out = {};
+  for (const [pid, rolls] of Object.entries(dice)) {
+    const valid =
+      order.includes(pid) &&
+      Array.isArray(rolls) &&
+      rolls.length > 0 &&
+      rolls.every((r) => Number.isInteger(r) && r >= 1 && r <= 20);
+    if (!valid) throw apiError('invalid-argument', 'Tiri di dado non validi: ogni tiro è un d20 di un pilota del draft.');
+    out[pid] = [...rolls];
+  }
+  return out;
 }
 
 /**
@@ -280,77 +382,6 @@ const P = {
   match: (lid, matchId) => `leagues/${lid}/matches/${matchId}`,
 };
 
-
-/**
- * Owner pid of a deck id `${ownerId}_${slot}` (owner ids may contain '_', e.g. 'm_abc').
- * @param {string} deckId
- * @returns {string | null}
- */
-function ownerFromDeckId(deckId) {
-  const cut = typeof deckId === 'string' ? deckId.lastIndexOf('_') : -1;
-  return cut > 0 ? deckId.slice(0, cut) : null;
-}
-
-/**
- * Validates the dice rolls of a draft order: null, or { pid: d20 rolls } for pids of the order.
- * @param {unknown} dice
- * @param {string[]} order
- * @returns {Object<string, number[]> | null} a copy
- */
-function checkDice(dice, order) {
-  if (dice === undefined || dice === null) return null;
-  if (typeof dice !== 'object' || Array.isArray(dice)) throw apiError('invalid-argument', 'Tiri di dado non validi.');
-  const out = {};
-  for (const [pid, rolls] of Object.entries(dice)) {
-    const valid =
-      order.includes(pid) &&
-      Array.isArray(rolls) &&
-      rolls.length > 0 &&
-      rolls.every((r) => Number.isInteger(r) && r >= 1 && r <= 20);
-    if (!valid) throw apiError('invalid-argument', 'Tiri di dado non validi: ogni tiro è un d20 di un pilota del draft.');
-    out[pid] = [...rolls];
-  }
-  return out;
-}
-
-/**
- * Italian explanation of why the GP table is not final yet: missing results first, then disputed ones (they
- * never count, not even when the completion is forced), then the ones still to confirm (unless forced), then
- * the sudden-death groups.
- * @param {{ matches: object[], pilots: string[], standings: object, force: boolean, nameOf: (pid: string) => string }} args
- * @returns {string}
- */
-function notFinalMessage({ matches, pilots, standings, force, nameOf }) {
-  const listed = new Set(pilots);
-  const relevant = matches.filter((m) => listed.has(m.p1) && listed.has(m.p2));
-  const missing = relevant.filter((m) => !hasResult(m)).length;
-  if (missing > 0) {
-    return missing === 1
-      ? 'Manca ancora 1 risultato: il GP non si può concludere.'
-      : `Mancano ancora ${missing} risultati: il GP non si può concludere.`;
-  }
-  const disputed = relevant.filter((m) => m.status === 'disputed').length;
-  if (disputed > 0) {
-    return disputed === 1
-      ? 'C’è un risultato contestato: correggilo o impostalo come organizzatore prima di concludere il GP.'
-      : `Ci sono ${disputed} risultati contestati: correggili o impostali come organizzatore prima di concludere il GP.`;
-  }
-  const unconfirmed = relevant.filter((m) => m.status !== 'confirmed').length;
-  if (!force && unconfirmed > 0) {
-    return unconfirmed === 1
-      ? '1 risultato è ancora da confermare: confermalo o correggilo, oppure concludi il GP forzando i risultati segnati.'
-      : `${unconfirmed} risultati sono ancora da confermare: confermali o correggili, oppure concludi il GP forzando i risultati segnati.`;
-  }
-  if (standings.pendingTiebreaks.length > 0) {
-    const seat = (pid) => pilots.indexOf(pid);
-    const groups = standings.pendingTiebreaks.map(
-      (t) => `${joinNames([...t.pids].sort((a, b) => seat(a) - seat(b)).map(nameOf))} (${t.position}° posto)`
-    );
-    return `Serve un game secco di spareggio tra ${groups.join('; tra ')}: inserisci lo spareggio prima di concludere il GP.`;
-  }
-  return 'La classifica del GP non è ancora definitiva: controlla i risultati.';
-}
-
 /**
  * Creates the domain API (docs/ARCHITECTURE.md §6) on top of a DocStore and an Auth adapter.
  * Every method is async (except watchLeague) and validates role and rules before writing; errors carry an
@@ -359,8 +390,9 @@ function notFinalMessage({ matches, pilots, standings, force, nameOf }) {
  * Methods (see the JSDoc of each one below): listMyLeagues, createLeague, getLeague, getInviteCode,
  * regenerateInviteCode, joinLeague, updateLeague, addManagedParticipant, updateParticipant, saveDeckMeta,
  * setDeckActive, saveDecklist, getDecklist, getEffectiveDecklist, setGpSchedule, proposeDraftOrder, startDraft,
- * makePick, undoLastPick, startRace, reportResult, adminSetResult, clearResult, setTiebreak, addPenalty,
- * removePenalty, completeGp, reopenGp, deleteLeague, watchLeague; plus `mode` and `now()` (the injected clock).
+ * makePick, undoLastPick, startRace, pairNextRound, reportResult, adminSetResult, setForfeit, markAbsent,
+ * markPresent, clearResult, addPenalty, removePenalty, completeGp, reopenGp, deleteLeague, watchLeague; plus `mode`
+ * and `now()` (the injected clock).
  *
  * @param {object} deps
  * @param {import('./docstore-local.js').DocStore} deps.db
@@ -368,7 +400,8 @@ function notFinalMessage({ matches, pilots, standings, force, nameOf }) {
  * @param {'firebase'|'demo'} [deps.mode]
  * @param {(sets: string[]) => Promise<import('../logic/cards.js').Pool>} [deps.getPool] card pool loader
  * @param {() => number} [deps.now] clock (ms since epoch)
- * @param {() => number} [deps.rng] float in [0, 1) for dice and invite codes (crypto-backed by default)
+ * @param {() => number} [deps.rng] float in [0, 1) for invite codes, draft dice and Swiss pairings (crypto-backed
+ *   by default)
  * @param {() => string} [deps.randomSalt] salt of each saved list version, 32 lower-case hex characters
  *   (generateSalt, i.e. crypto.getRandomValues, by default)
  * @returns {object} the API
@@ -439,7 +472,7 @@ export function createApi({
 
   const loadParticipants = (lid) => db.getCollection(P.participants(lid));
   const loadDecks = (lid) => db.getCollection(P.decks(lid));
-  const loadGps = async (lid) => (await db.getCollection(P.gps(lid))).sort((a, b) => a.number - b.number);
+  const loadGps = (lid) => db.getCollection(P.gps(lid));
 
   function namer(participants) {
     const names = new Map(participants.map((p) => [p.id, p.displayName]));
@@ -481,7 +514,8 @@ export function createApi({
 
   /**
    * Creates a league owned by the signed-in user, with its invite code and GP 1; the organizer also joins as
-   * a participant unless `organizerPlays` is false.
+   * a participant unless `organizerPlays` is false. Settings are normalized (settings.js: match points included,
+   * unknown fields such as the GP points tables of the previous format dropped).
    * @param {{ name: string, settings?: object, organizerPlays?: boolean, isConstructor?: boolean,
    *   displayName?: string }} args
    * @returns {Promise<string>} the league id
@@ -574,10 +608,10 @@ export function createApi({
   }
 
   /**
-   * The signed-in user joins the league with the invite code. `joinedGp` is the current GP while it is in
-   * development, else the next one; only people joining before the GP 1 lists are public can be constructors
-   * (otherwise they join as pilot only). An existing participant is refused (but the league is added back to
-   * their list of leagues).
+   * The signed-in user joins the league with the invite code, also with the season under way. `joinedGp` is the
+   * current GP while it is in development, else the next one; only people joining before the GP 1 lists are public
+   * can be constructors (otherwise they join as pilot only). An existing participant is refused (but the league is
+   * added back to their list of leagues).
    * @param {string} lid
    * @param {string} code
    * @param {{ displayName?: string, isConstructor?: boolean }} [options]
@@ -652,8 +686,10 @@ export function createApi({
   }
 
   /**
-   * Updates league fields (organizers): `name`, `registrationOpen`, `settings` (only before the GP 1 lists are
-   * public) and `adminUids` (owner only; must keep the owner).
+   * Updates league fields (organizers): `name`, `registrationOpen`, `settings` and `adminUids` (owner only; must
+   * keep the owner). `settings` may be partial: it is merged over the current settings and normalized, so the new
+   * shape is stored (match points included, the GP points tables of the previous format dropped); it can change
+   * only before the GP 1 lists are public.
    * @param {string} lid
    * @param {{ name?: string, registrationOpen?: boolean, settings?: object, adminUids?: string[] }} patch
    * @returns {Promise<void>}
@@ -678,6 +714,9 @@ export function createApi({
       update.registrationOpen = patch.registrationOpen;
     }
     if (keys.includes('settings')) {
+      if (!patch.settings || typeof patch.settings !== 'object' || Array.isArray(patch.settings)) {
+        throw apiError('invalid-argument', 'Impostazioni del campionato non valide.');
+      }
       const gp1 = await db.getDoc(P.gp(lid, 1));
       if (!beforeSeasonStart(league, gp1, now())) {
         throw apiError(
@@ -685,7 +724,7 @@ export function createApi({
           'Le regole non si possono più cambiare: la stagione è iniziata (liste del GP 1 pubblicate).'
         );
       }
-      update.settings = normalizeSettings(patch.settings);
+      update.settings = normalizeSettings({ ...league.settings, ...patch.settings });
     }
     if (keys.includes('adminUids')) {
       requireOwner(league, user);
@@ -706,9 +745,9 @@ export function createApi({
   // ---------------------------------------------------------------------------------------------- participants
 
   /**
-   * Adds a participant without an account (organizers act on their behalf): pid 'm_' + random id.
-   * `joinedGp` defaults to the current GP while in development, else the next one. Constructors only before
-   * the GP 1 lists are public, and from GP 1.
+   * Adds a participant without an account (organizers act on their behalf): pid 'm_' + random id. `joinedGp`
+   * defaults to the current GP while in development, else the next one. Constructors only before the GP 1 lists
+   * are public, and from GP 1.
    * @param {string} lid
    * @param {{ displayName: string, isConstructor?: boolean, joinedGp?: number }} args
    * @returns {Promise<string>} the new pid
@@ -746,7 +785,9 @@ export function createApi({
 
   /**
    * Updates a participant: the participant themselves may change only `displayName`; organizers may also
-   * change `active`, `joinedGp` and `isConstructor` (the role only before the GP 1 lists are public).
+   * change `active` (a pilot made inactive takes part in no more drafts; their decks stay in the draft), `joinedGp`
+   * and `isConstructor` (becoming a constructor only before the GP 1 lists are public, becoming pilot-only also
+   * after: their decks leave the race).
    * @param {string} lid
    * @param {string} pid
    * @param {{ displayName?: string, isConstructor?: boolean, active?: boolean, joinedGp?: number }} patch
@@ -786,9 +827,14 @@ export function createApi({
     if (keys.includes('isConstructor')) {
       if (typeof patch.isConstructor !== 'boolean') throw apiError('invalid-argument', 'Ruolo non valido.');
       if (patch.isConstructor !== participant.isConstructor) {
-        const gp1 = await db.getDoc(P.gp(lid, 1));
-        if (!beforeSeasonStart(league, gp1, now())) {
-          throw apiError('failed-precondition', 'Il ruolo si può cambiare solo prima della pubblicazione delle liste del GP 1.');
+        // Becoming a constructor after the GP 1 lists are public would mean building decks after seeing the
+        // others'. The other way (a constructor without decks, or who gives up) stays possible.
+        const gp1 = patch.isConstructor ? await db.getDoc(P.gp(lid, 1)) : null;
+        if (patch.isConstructor && !beforeSeasonStart(league, gp1, now())) {
+          throw apiError(
+            'failed-precondition',
+            'Dopo la pubblicazione delle liste del GP 1 un pilota non può più diventare costruttore: può restare solo pilota.'
+          );
         }
         const from = update.joinedGp ?? participant.joinedGp ?? 1;
         if (patch.isConstructor && from !== 1) {
@@ -808,7 +854,8 @@ export function createApi({
    * constructors own decks. Names: 1..60 characters, unique in the league (case, accents and spacing ignored),
    * frozen once the GP 1 lists are public (organizers exempt). Once the GP 1 lists are public only an organizer
    * can create a deck (a late deck enters by organizer decision). On update, an omitted name keeps the current
-   * one. The Moxfield link belongs to each list version (saveDecklist): a `moxfieldUrl` passed here is ignored.
+   * one. The Moxfield link belongs to each list version
+   * (saveDecklist): a `moxfieldUrl` passed here is ignored.
    * @param {string} lid
    * @param {{ ownerId: string, slot: number, name?: string }} args
    * @returns {Promise<string>} the deck id
@@ -835,11 +882,13 @@ export function createApi({
     // The GP 1 lists of everybody are public from the GP 1 reveal: a deck created after that would be built
     // knowing them (rules: isNewDeck).
     const gp1 = admin ? null : await db.getDoc(P.gp(lid, 1));
-    if (!existing && !admin && isRevealed(gp1, now())) {
-      throw apiError(
-        'failed-precondition',
-        'Le liste del GP 1 sono già state pubblicate: un nuovo mazzo lo può aggiungere solo un organizzatore.'
-      );
+    if (!existing) {
+      if (!admin && isRevealed(gp1, now())) {
+        throw apiError(
+          'failed-precondition',
+          'Le liste del GP 1 sono già state pubblicate: un nuovo mazzo lo può aggiungere solo un organizzatore.'
+        );
+      }
     }
 
     const deckName = existing && name === undefined ? existing.name : cleanText(name);
@@ -876,7 +925,8 @@ export function createApi({
   }
 
   /**
-   * Withdraws (active false) or reinstates a deck (organizers): withdrawn decks cannot be drafted.
+   * Withdraws (active false) or reinstates a deck (organizers): withdrawn decks cannot be picked in the drafts that
+   * start afterwards.
    * @param {string} lid
    * @param {string} deckId
    * @param {boolean} active
@@ -894,7 +944,7 @@ export function createApi({
       if (!owner || owner.isConstructor !== true) {
         throw apiError(
           'failed-precondition',
-          'Il proprietario di questo mazzo è solo pilota: rendilo costruttore da Gestione prima di rimettere in gara il mazzo.'
+          'Il proprietario di questo mazzo è solo pilota: cambia il suo ruolo in costruttore da Gestione prima di rimettere in gara il mazzo.'
         );
       }
     }
@@ -903,22 +953,30 @@ export function createApi({
 
   // ---------------------------------------------------------------------------------------------- decklists
 
-  /** A decklist document as stored (no visibility emulation); null when missing or not readable. */
+  /**
+   * A decklist document as stored (no visibility emulation), with only its well-formed entries (withCardEntries);
+   * null when missing or not readable.
+   */
   async function readDecklist(lid, deckId, gp) {
+    let list;
     try {
-      return await db.getDoc(P.decklist(lid, deckId, gp));
+      list = await db.getDoc(P.decklist(lid, deckId, gp));
     } catch (err) {
       if (err && err.code === 'permission-denied') return null;
       throw err;
     }
+    return list ? withCardEntries(list) : null;
   }
 
   /**
    * Submits the list of a deck for the current GP (deck owner or organizer), while `canSubmitLists` allows it.
+   * An owner withdrawn from the league (participant `active: false`) is refused: their decks keep racing with the
+   * last list they delivered and only an organizer can change it (REGOLAMENTO, Ritiri).
    * The text is parsed, resolved against the league's card pool and validated; for non-organizers unreadable
    * lines, an illegal list or more than `maxChanges` changes (on the 75, against the deck's list effective in
-   * the previous GP) are errors (`err.validation`, `err.parseErrors`, `err.changes`, `err.diff` carry the
-   * details). Organizers may force any list: unknown cards are then kept under their typed name.
+   * the previous GP, well-formed entries only) are errors (`err.validation`, `err.parseErrors`, `err.changes`,
+   * `err.diff` carry the details). Organizers may force any list: unknown cards are then kept under their typed
+   * name.
    * From GP 2 on, a deck without a list of an earlier GP gets one only from an organizer (a late deck enters
    * by organizer decision). `moxfieldUrl` ('' or a Moxfield deck link, normalized) is stored with this version
    * and hidden like the list. Every version gets a new random salt, stored in the hidden list only; the public
@@ -938,6 +996,13 @@ export function createApi({
     if (!deck) throw apiError('not-found', 'Mazzo non trovato.');
     if (!admin && deck.ownerId !== user.uid) {
       throw apiError('permission-denied', 'Puoi consegnare solo le liste dei tuoi mazzi.');
+    }
+    if (!admin) {
+      // A constructor who withdrew delivers no more lists: their decks stay in the draft with the last one
+      // (REGOLAMENTO, Ritiri). Organizers still can (rules: isDecklistWrite, isOwnSubmission read the participant).
+      const owner = await db.getDoc(P.participant(lid, deck.ownerId));
+      if (!owner) throw apiError('not-found', 'Costruttore non trovato.');
+      if (owner.active === false) throw apiError('failed-precondition', withdrawnListsReason());
     }
     const n = league.currentGp;
     const gp = await db.getDoc(P.gp(lid, n));
@@ -1062,6 +1127,9 @@ export function createApi({
   /**
    * One version of a deck's list. Lists stay hidden until their GP is revealed, except to the deck owner and to
    * whoever submitted the list: `{ hidden: true }` in that case (the Firestore rule, emulated in every mode).
+   * `main` and `side` hold only the well-formed entries (`{ name, qty }`, see withCardEntries): the rules cannot
+   * check the entries, and the pages must never render anything else. A list with malformed entries that counted
+   * in its fingerprint then fails the check against its receipt (the deck page shows «non coincide»).
    * @param {string} lid
    * @param {string} deckId
    * @param {number} gp list version (GP number)
@@ -1084,7 +1152,7 @@ export function createApi({
     if (!list) return null;
     const mine = !!user && (list.ownerId === user.uid || list.submittedBy === user.uid);
     if (!mine && !isRevealed(gpDoc, now())) return { hidden: true };
-    return list;
+    return withCardEntries(list);
   }
 
   /**
@@ -1110,7 +1178,7 @@ export function createApi({
     return { version, list };
   }
 
-  // ---------------------------------------------------------------------------------------------- GP and draft
+  // ---------------------------------------------------------------------------------------------- GP schedule
 
   /**
    * Sets the planned date of a GP and/or the time its lists become public (organizers). `date`: 'YYYY-MM-DD'
@@ -1139,7 +1207,7 @@ export function createApi({
     }
     if (revealAt !== undefined) {
       if (gp.status !== 'development') {
-        throw apiError('failed-precondition', 'Il draft di questo GP è già iniziato: le liste sono pubbliche.');
+        throw apiError('failed-precondition', 'La gara di questo GP è già partita: le liste sono pubbliche.');
       }
       if (revealAt === null || revealAt === '') {
         update.revealAt = null;
@@ -1158,13 +1226,14 @@ export function createApi({
     await db.updateDoc(P.gp(lid, number), update);
   }
 
+  // ---------------------------------------------------------------------------------------------- draft
+
   /**
-   * The draft order the rulebook gives for GP `n` (read only, nothing is written): GP 1 by d20 (highest first,
-   * ties re-roll), later GPs by the drivers' standings (fewest points first, then worse placement in the last
-   * completed GP, then dice). Pilots are the eligible participants (active, joined by GP n).
+   * The rulebook pick order of GP n (nothing is written): GP 1 by dice, from GP 2 the reverse drivers' standings
+   * with dice among the pilots sharing a position (draft.js), for the participants who can race GP n.
    * @param {string} lid
    * @param {number} n
-   * @returns {Promise<{ order: string[], dice: Object<string, number[]> | null, method: 'dice'|'standings' }>}
+   * @returns {Promise<{ order: string[], dice: Object<string, number[]> | null, method: 'dice' | 'standings' }>}
    */
   async function proposeDraftOrder(lid, n) {
     const league = await loadLeague(lid);
@@ -1176,16 +1245,18 @@ export function createApi({
       return { order, dice, method: 'dice' };
     }
     const [decks, gps] = await Promise.all([loadDecks(lid), loadGps(lid)]);
-    const season = computeSeason({ settings: league.settings, participants, decks, gps });
+    const season = computeSeasonStandings({ settings: league.settings, participants, decks, gps });
     const { order, dice } = standingsDraftOrder({ pids, season, rng });
     return { order, dice, method: 'standings' };
   }
 
   /**
-   * Opens the draft of the current GP (organizers): the GP must be in development (or in draft with no pick
-   * yet, to restart it), every pid eligible, at least 2 pilots and at least as many draftable decks (active,
-   * with a list for the GP). Without `order` the rulebook order of proposeDraftOrder is used. The lists of
-   * the GP become public now if they were not already.
+   * Opens the draft of the current GP (organizers): the GP must be in development (or in draft with no pick yet,
+   * to restart it, e.g. without a pilot who is absent), every pid can race GP n, at least 2 pilots and at least as
+   * many decks in the draft as pilots. Without `order` the rulebook order of proposeDraftOrder is used; the
+   * organizer may pass any order of present pilots (method 'manual'). Writes the order and, for the security rules
+   * of the picks, the decks in the draft (`draftDecks`: not withdrawn, with a list for the GP) and the decks every
+   * pilot drove in the earlier GPs (`driven`). The lists of the GP become public now if they were not already.
    * @param {string} lid
    * @param {number} n
    * @param {{ order?: string[], dice?: Object<string, number[]> | null, method?: 'dice'|'standings'|'manual' }} [args]
@@ -1198,6 +1269,12 @@ export function createApi({
     if (number !== league.currentGp) {
       throw apiError('failed-precondition', `Il draft si fa solo per il GP in preparazione (GP ${league.currentGp}).`);
     }
+    if (number > 1) {
+      const previous = await db.getDoc(P.gp(lid, number - 1));
+      if (!previous || previous.status !== 'completed') {
+        throw apiError('failed-precondition', `Il GP ${number - 1} non è ancora concluso.`);
+      }
+    }
     const gp = await loadGp(lid, number);
     const restart = gp.status === 'draft' && (!Array.isArray(gp.picks) || gp.picks.length === 0);
     if (gp.status !== 'development' && !restart) {
@@ -1205,7 +1282,7 @@ export function createApi({
         'failed-precondition',
         gp.status === 'draft'
           ? 'Il draft è già iniziato: per ricominciarlo annulla prima tutte le scelte.'
-          : 'Il draft di questo GP è già concluso.'
+          : 'La gara di questo GP è già partita.'
       );
     }
     const plan =
@@ -1222,7 +1299,7 @@ export function createApi({
       throw apiError('invalid-argument', 'Metodo dell’ordine del draft non valido (dado, classifica o manuale).');
     }
     const diceMap = checkDice(plan.dice, plan.order);
-    const participants = await loadParticipants(lid);
+    const [participants, decks, gps] = await Promise.all([loadParticipants(lid), loadDecks(lid), loadGps(lid)]);
     const nameOf = namer(participants);
     const eligible = new Set(eligiblePilots({ participants, gpNumber: number }));
     const excluded = plan.order.filter((pid) => !eligible.has(pid));
@@ -1233,12 +1310,15 @@ export function createApi({
     if (plan.order.length < 2) {
       throw apiError('failed-precondition', 'Servono almeno 2 piloti per correre un GP.');
     }
-    const decks = await loadDecks(lid);
-    const draftable = decks.filter((d) => d.active !== false && effectiveVersion(d, number) !== null);
-    if (draftable.length < plan.order.length) {
+    const draftDecks = decks
+      .filter((d) => d.active !== false && effectiveVersion(d, number) !== null)
+      .map((d) => d.id)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (draftDecks.length < plan.order.length) {
       throw apiError(
         'failed-precondition',
-        `Mazzi insufficienti: ${draftable.length} con la lista per il GP ${number}, ne servono almeno ${plan.order.length} (uno per pilota).`
+        `Mazzi insufficienti: ${draftDecks.length} con la lista per il GP ${number}, ` +
+          `ne servono almeno ${plan.order.length} (uno per pilota).`
       );
     }
     const update = {
@@ -1246,20 +1326,22 @@ export function createApi({
       draftOrder: [...plan.order],
       dice: diceMap,
       orderMethod: plan.method,
+      draftDecks,
+      driven: drivenByPilot({ gps, pids: plan.order, gpNumber: number }),
       picks: [],
       pickedDeckIds: [],
     };
     // The lists become public now, unless they already were. Server time: the security rules compare revealAt
     // with the server clock, not this device's.
-    const t = now();
-    if (gp.revealAt === null || gp.revealAt === undefined || gp.revealAt > t) update.revealAt = SERVER_TIME;
+    if (!isRevealed(gp, now())) update.revealAt = SERVER_TIME;
     await db.updateDoc(P.gp(lid, number), update);
     return { order: [...plan.order], dice: diceMap, method: plan.method };
   }
 
   /**
-   * Picks a deck in the draft: the pilot on turn for themselves, or an organizer for the pilot on turn
-   * (`pid`). Runs in a transaction on the GP, the previous GP and the deck; only `picks` and `pickedDeckIds`
+   * Picks a deck in the draft: the pilot on turn for themselves, or an organizer for the pilot on turn (`pid`).
+   * The deck must be in the draft, not picked yet and not one the pilot drove in an earlier GP, unless they drove
+   * every deck still free (validatePick in draft.js). Transaction on the GP; only `picks` and `pickedDeckIds`
    * change.
    * @param {string} lid
    * @param {number} n
@@ -1277,25 +1359,20 @@ export function createApi({
     if (picker !== user.uid && !admin) {
       throw apiError('permission-denied', 'Solo un organizzatore può scegliere al posto di un altro pilota.');
     }
+    const deck = await db.getDoc(P.deck(lid, deckId));
+    if (!deck) throw apiError('not-found', 'Mazzo non trovato.');
     const at = now();
     return db.transaction(async (tx) => {
       const gp = await tx.get(P.gp(lid, number));
       if (!gp) throw apiError('not-found', `Il GP ${number} non è ancora stato aperto.`);
-      const prevGp = number > 1 ? await tx.get(P.gp(lid, number - 1)) : null;
-      const deck = await tx.get(P.deck(lid, deckId));
       if (gp.status === 'draft' && !isDraftComplete(gp) && currentPicker(gp) !== picker) {
         throw apiError('failed-precondition', picker === user.uid ? 'Non è il tuo turno.' : 'Non è il turno di questo pilota.');
       }
-      if (!deck) throw apiError('not-found', 'Mazzo non trovato.');
-      const check = validatePick({
-        gp,
-        prevGp,
-        pid: picker,
-        deckId,
-        decks: [deck],
-        hasList: (id) => id === deck.id && effectiveVersion(deck, number) !== null,
-      });
-      if (!check.ok) throw apiError('failed-precondition', check.reason);
+      const check = validatePick({ gp, pid: picker, deckId, deck: { ...deck, id: deckId } });
+      if (!check.ok) {
+        const reason = picker === user.uid ? check.reason : check.reason.replace('Hai già guidato', 'Ha già guidato');
+        throw apiError('failed-precondition', reason);
+      }
       const next = applyPick(gp, { pid: picker, deckId, at, by: user.uid });
       tx.update(P.gp(lid, number), { picks: next.picks, pickedDeckIds: next.pickedDeckIds });
       return { ...next.picks[next.picks.length - 1] };
@@ -1303,9 +1380,9 @@ export function createApi({
   }
 
   /**
-   * Removes the last pick of a running draft (organizers). With `expect` (the pick the organizer is looking
-   * at: number of picks, and pilot and deck of the last one) nothing is undone when the stored picks differ,
-   * e.g. because the pilot on turn picked meanwhile.
+   * Removes the last pick of a running draft (organizers). With `expect` (the pick the organizer is looking at:
+   * number of picks, and pilot and deck of the last one) nothing is undone when the stored picks differ, e.g.
+   * because the pilot on turn picked meanwhile.
    * @param {string} lid
    * @param {number} n
    * @param {{ expect?: { count: number, pid: string, deckId: string } | null }} [options]
@@ -1343,12 +1420,57 @@ export function createApi({
     });
   }
 
+  // ---------------------------------------------------------------------------------------------- race
+
   /**
-   * Starts the race once every pilot has picked (organizers): freezes `pilots` (= draft order) and
-   * `deckByPilot`, and creates the round-robin matches of the rulebook.
+   * Writes the matches of round `round` of `gp` (pairRound in swiss.js over `matches`, the matches of the GP so
+   * far), in batches of MATCH_BATCH (the security rules check every match create), then returns the round: the
+   * caller writes the GP (the bye). Matches carry no timestamps.
+   */
+  async function writeRound(lid, league, gp, matches, round) {
+    const number = Number(gp.number);
+    const { pairs, bye, rematches } = pairRound({ gp, matches, settings: league.settings, round, rng });
+    const created = pairs.map((p) => ({
+      id: `g${number}-r${round}-${p.table}`,
+      gp: number,
+      round,
+      table: p.table,
+      p1: p.p1,
+      p2: p.p2,
+      d1: gp.deckByPilot[p.p1],
+      d2: gp.deckByPilot[p.p2],
+      g1: null,
+      g2: null,
+      status: 'pending',
+      reports: {},
+      adminResult: null,
+      forfeit: null,
+      confirmedAt: null,
+      updatedAt: null,
+      updatedBy: null,
+    }));
+    await commitInChunks(
+      created.map((m) => ({ type: 'set', path: P.match(lid, m.id), data: withoutId(m) })),
+      MATCH_BATCH
+    );
+    return { round, matches: created, bye, rematches };
+  }
+
+  /** The `byes` of a GP with the bye of `round` set to `pid` (or removed when null). */
+  function byesWith(gp, round, pid) {
+    const byes = { ...(gp.byes && typeof gp.byes === 'object' ? gp.byes : {}) };
+    delete byes[String(round)];
+    if (pid) byes[String(round)] = pid;
+    return byes;
+  }
+
+  /**
+   * Starts the race once every pilot has picked (organizers): freezes `pilots` (= draft order) and `deckByPilot`
+   * (from the picks) and pairs round 1 at random (swiss.js). Matches of the GP left by an interrupted earlier start
+   * are deleted first; then the matches of round 1, then the GP (status racing, the bye of round 1 if any).
    * @param {string} lid
    * @param {number} n
-   * @returns {Promise<object[]>} the created matches
+   * @returns {Promise<{ round: number, matches: object[], bye: string | null, rematches: number }>} round 1
    */
   async function startRace(lid, n) {
     const { league } = await adminContext(lid);
@@ -1365,24 +1487,91 @@ export function createApi({
     if (!isDraftComplete(gp) || pilots.some((pid) => !deckByPilot[pid])) {
       throw apiError('failed-precondition', 'Il draft non è concluso: tutti i piloti devono scegliere il mazzo.');
     }
-    const matches = buildMatches(number, pilots);
-    const fresh = new Map(matches.map((m) => [m.id, withoutId(m)]));
-    // Leftovers of an interrupted earlier start (other pilots, or the same ones in another draft order) would
-    // count in the standings, and the rules let organizers change only the result fields of an existing match:
-    // every match of this GP that is not exactly one of the new ones is deleted first, in batches of its own.
-    const stale = (await db.getCollection(P.matches(lid))).filter(
-      (m) => Number(m.gp) === number && !sameFields(withoutId(m), fresh.get(m.id))
-    );
+    const stale = (await db.getCollection(P.matches(lid))).filter((m) => Number(m.gp) === number);
     await commitInChunks(stale.map((m) => ({ type: 'delete', path: P.match(lid, m.id) })));
-    // Then the matches, in small batches (the security rules check every match create and Firestore limits the
-    // rule expressions evaluated per request), then the GP. Re-running after an interruption is safe: matches
-    // carry no timestamps, so writing an identical one again changes nothing.
-    await commitInChunks(
-      matches.map((m) => ({ type: 'set', path: P.match(lid, m.id), data: fresh.get(m.id) })),
-      MATCH_BATCH
-    );
-    await db.updateDoc(P.gp(lid, number), { status: 'racing', pilots, deckByPilot, startedAt: SERVER_TIME });
-    return matches;
+    const racing = { ...gp, pilots, deckByPilot, byes: {}, absent: [] };
+    const first = await writeRound(lid, league, racing, [], 1);
+    await db.updateDoc(P.gp(lid, number), {
+      status: 'racing',
+      pilots,
+      deckByPilot,
+      byes: byesWith(racing, 1, first.bye),
+      absent: [],
+      startedAt: SERVER_TIME,
+    });
+    return first;
+  }
+
+  /**
+   * Pairs the next Swiss round of the racing GP n (organizers): fewer rounds than settings.roundsPerGp so far,
+   * every match of the GP with its final result (else failed-precondition with `err.unfinished`, as completeGp)
+   * and at least 2 pilots not absent. With `redo` it pairs again the last round instead, while none of its matches
+   * has a result, a report or a forfeit (an interrupted pairing, a pilot who left right after it): its matches
+   * and bye are removed first. Writes the matches of the round, then the bye (`gp.byes`).
+   * @param {string} lid
+   * @param {number} n
+   * @param {{ redo?: boolean }} [options]
+   * @returns {Promise<{ round: number, matches: object[], bye: string | null, rematches: number }>}
+   */
+  async function pairNextRound(lid, n, { redo = false } = {}) {
+    const { league } = await adminContext(lid);
+    const number = checkGpNumber(n, league.settings);
+    const gp = await loadGp(lid, number);
+    if (gp.status !== 'racing') {
+      throw apiError(
+        'failed-precondition',
+        gp.status === 'completed' ? 'Questo GP è già concluso.' : 'La gara di questo GP non è ancora partita.'
+      );
+    }
+    const [allMatches, participants] = await Promise.all([db.getCollection(P.matches(lid)), loadParticipants(lid)]);
+    let matches = allMatches.filter((m) => Number(m.gp) === number).sort(byRoundAndTable);
+    let paired = roundsPaired(gp, matches);
+    let base = gp;
+    if (redo) {
+      const last = matches.filter((m) => Number(m.round) === paired);
+      const touched = last.some(
+        (m) => m.status !== 'pending' || forfeitOf(m).length > 0 || (m.reports && Object.keys(m.reports).length > 0)
+      );
+      if (paired === 0 || touched) {
+        throw apiError(
+          'failed-precondition',
+          'Gli accoppiamenti si possono rifare solo finché nessuna partita del turno ha un risultato.'
+        );
+      }
+      await commitInChunks(last.map((m) => ({ type: 'delete', path: P.match(lid, m.id) })));
+      base = { ...gp, byes: byesWith(gp, paired, null) };
+      matches = matches.filter((m) => Number(m.round) !== paired);
+      paired -= 1;
+    } else {
+      const total = league.settings.roundsPerGp;
+      if (paired >= total) {
+        throw apiError('failed-precondition', `Il GP ${number} ha già tutti i turni previsti (${total}).`);
+      }
+      const open = matches.filter((m) => !isSettled(m));
+      if (open.length > 0) {
+        const groups = {
+          pending: open.filter((m) => m.status !== 'reported' && m.status !== 'disputed'),
+          reported: open.filter((m) => m.status === 'reported'),
+          disputed: open.filter((m) => m.status === 'disputed'),
+        };
+        const head = `Il turno ${paired + 1} del GP ${number} non si può ancora generare`;
+        throw apiError('failed-precondition', unfinishedMessage(head, groups, namer(participants)), {
+          unfinished: {
+            pending: groups.pending.map((m) => m.id),
+            reported: groups.reported.map((m) => m.id),
+            disputed: groups.disputed.map((m) => m.id),
+          },
+        });
+      }
+    }
+    const absent = new Set(Array.isArray(gp.absent) ? gp.absent : []);
+    const present = (Array.isArray(gp.pilots) ? gp.pilots : []).filter((pid) => !absent.has(pid));
+    if (present.length < 2) {
+      throw apiError('failed-precondition', 'Servono almeno 2 piloti presenti per giocare un altro turno.');
+    }
+    const next = await writeRound(lid, league, base, matches, paired + 1);
+    await db.updateDoc(P.gp(lid, number), { byes: byesWith(base, next.round, next.bye) });
+    return next;
   }
 
   // ---------------------------------------------------------------------------------------------- results
@@ -1397,11 +1586,25 @@ export function createApi({
     return match;
   }
 
+  /** The result fields an organizer writes on a match (adminSetResult, setForfeit, markAbsent, clearResult). */
+  function resultFields(next) {
+    return {
+      g1: next.g1,
+      g2: next.g2,
+      status: next.status,
+      adminResult: next.adminResult,
+      forfeit: next.forfeit,
+      confirmedAt: next.confirmedAt,
+      updatedAt: next.updatedAt,
+      updatedBy: next.updatedBy,
+    };
+  }
+
   /**
    * A player reports the result of their match (g1/g2 = games won by p1/p2), or an organizer reports on behalf
-   * of one of the two players (`asPid`). Both reports equal → confirmed; different → disputed. Transaction on
-   * the match and its GP (which must be racing); only reports, g1, g2, status, confirmedAt, updatedAt and
-   * updatedBy change.
+   * of one of the two players (`asPid`). Both reports equal → confirmed; different → disputed. Refused on a
+   * match decided by forfeit (only organizers change it). Transaction on the match and its GP (which must be
+   * racing); only reports, g1, g2, status, confirmedAt, updatedAt and updatedBy change.
    * @param {string} lid
    * @param {string} matchId
    * @param {{ g1: number, g2: number }} score
@@ -1430,6 +1633,7 @@ export function createApi({
           ? apiError('invalid-argument', 'Questo pilota non gioca questa partita.')
           : apiError('permission-denied', own);
       }
+      if (forfeitOf(match).length > 0) throw apiError('failed-precondition', FORFEITED);
       let next;
       try {
         next = applyReport(match, pid, score, { now: at, by: user.uid });
@@ -1451,7 +1655,7 @@ export function createApi({
 
   /**
    * The organizer sets (or overrides) the result of a match of a racing GP: status confirmed, `adminResult`
-   * recorded, players' reports kept.
+   * recorded, a forfeit removed, players' reports kept.
    * @param {string} lid
    * @param {string} matchId
    * @param {{ g1: number, g2: number }} score
@@ -1474,21 +1678,134 @@ export function createApi({
       } catch (err) {
         throw apiError('invalid-argument', err.message);
       }
-      tx.update(P.match(lid, matchId), {
-        g1: next.g1,
-        g2: next.g2,
-        status: next.status,
-        adminResult: next.adminResult,
-        confirmedAt: next.confirmedAt,
-        updatedAt: next.updatedAt,
-        updatedBy: next.updatedBy,
-      });
+      tx.update(P.match(lid, matchId), resultFields(next));
       return next;
     });
   }
 
   /**
-   * Clears the result of a match of a racing GP (organizers): back to pending, reports and override removed.
+   * The organizer records a forfeit ("sconfitta a tavolino") on a match of a racing GP: `pids` = the absent
+   * players (p1 and/or p2, as an array or a single pid). One absent: 0-2 for them, 2-0 for the opponent; both
+   * absent: a 0-2 loss for both. Status confirmed, `forfeit` and `adminResult` recorded, players' reports kept.
+   * @param {string} lid
+   * @param {string} matchId
+   * @param {string | string[]} pids
+   * @returns {Promise<object>} the updated match
+   */
+  async function setForfeit(lid, matchId, pids) {
+    const { user } = await adminContext(lid);
+    checkId(matchId, 'Partita non valida.');
+    const list = typeof pids === 'string' ? [pids] : pids;
+    if (
+      !Array.isArray(list) ||
+      list.length === 0 ||
+      list.length > 2 ||
+      list.some((pid) => typeof pid !== 'string' || !ID_PATTERN.test(pid))
+    ) {
+      throw apiError('invalid-argument', 'Indica quale pilota era assente (uno o entrambi i giocatori della partita).');
+    }
+    const at = now();
+    return db.transaction(async (tx) => {
+      const match = await racingMatch(
+        tx,
+        lid,
+        matchId,
+        'Le sconfitte a tavolino si segnano solo mentre il GP è in gara: riapri il GP per modificarle.'
+      );
+      let next;
+      try {
+        next = applyForfeit(match, list, { now: at, by: user.uid });
+      } catch (err) {
+        throw apiError('invalid-argument', err.message);
+      }
+      tx.update(P.match(lid, matchId), resultFields(next));
+      return next;
+    });
+  }
+
+  /**
+   * Marks a pilot absent for the rest of the evening of racing GP n (organizers): every match of theirs in GP n
+   * still to be played (pending: no result, no report) becomes a forfeit; a match already lost by forfeit by the
+   * opponent becomes a double forfeit. Matches already played stay as they are (rulebook «Assenze»): confirmed
+   * results, and reported or disputed ones, which the opponent confirms or the organizer settles. The pilot joins
+   * `gp.absent`: the next rounds do not pair them (markPresent takes it back). Transaction on the GP and the pilot's
+   * matches.
+   * @param {string} lid
+   * @param {number} n
+   * @param {string} pid
+   * @returns {Promise<object[]>} the updated matches ([] when nothing changed)
+   */
+  async function markAbsent(lid, n, pid) {
+    const { user, league } = await adminContext(lid);
+    const number = checkGpNumber(n, league.settings);
+    checkId(pid, 'Pilota non valido.');
+    const ids = (await db.getCollection(P.matches(lid)))
+      .filter((m) => Number(m.gp) === number && (m.p1 === pid || m.p2 === pid))
+      .map((m) => m.id);
+    const at = now();
+    return db.transaction(async (tx) => {
+      const gp = await tx.get(P.gp(lid, number));
+      if (!gp) throw apiError('not-found', `Il GP ${number} non è ancora stato aperto.`);
+      if (gp.status !== 'racing') {
+        throw apiError(
+          'failed-precondition',
+          gp.status === 'completed'
+            ? 'Il GP è concluso: riaprilo per segnare un’assenza.'
+            : 'Le assenze si segnano quando la gara del GP è partita.'
+        );
+      }
+      if (!Array.isArray(gp.pilots) || !gp.pilots.includes(pid)) {
+        throw apiError('invalid-argument', 'Questo pilota non corre questo GP.');
+      }
+      const matches = [];
+      for (const id of ids) {
+        const match = await tx.get(P.match(lid, id));
+        if (match) matches.push(match);
+      }
+      const updated = [];
+      for (const match of matches) {
+        const absent = forfeitOf(match);
+        if (absent.includes(pid)) continue;
+        let who = null;
+        if (absent.length > 0) who = [...absent, pid];
+        else if (match.status === 'pending') who = [pid];
+        if (!who) continue;
+        const next = applyForfeit(match, who, { now: at, by: user.uid });
+        tx.update(P.match(lid, match.id), resultFields(next));
+        updated.push(next);
+      }
+      const absent = Array.isArray(gp.absent) ? gp.absent : [];
+      if (!absent.includes(pid)) tx.update(P.gp(lid, number), { absent: [...absent, pid] });
+      return updated;
+    });
+  }
+
+  /**
+   * Takes back the absence of a pilot in racing GP n (organizers): the next rounds pair them again. The forfeits
+   * already given stay (clearResult removes one).
+   * @param {string} lid
+   * @param {number} n
+   * @param {string} pid
+   * @returns {Promise<void>}
+   */
+  async function markPresent(lid, n, pid) {
+    const { league } = await adminContext(lid);
+    const number = checkGpNumber(n, league.settings);
+    checkId(pid, 'Pilota non valido.');
+    await db.transaction(async (tx) => {
+      const gp = await tx.get(P.gp(lid, number));
+      if (!gp) throw apiError('not-found', `Il GP ${number} non è ancora stato aperto.`);
+      if (gp.status !== 'racing') {
+        throw apiError('failed-precondition', 'Le assenze si cambiano solo durante la gara del GP.');
+      }
+      const absent = Array.isArray(gp.absent) ? gp.absent : [];
+      if (absent.includes(pid)) tx.update(P.gp(lid, number), { absent: absent.filter((id) => id !== pid) });
+    });
+  }
+
+  /**
+   * Clears the result of a match of a racing GP (organizers): back to pending, reports, organizer's result and
+   * forfeit removed.
    * @param {string} lid
    * @param {string} matchId
    * @returns {Promise<object>} the updated match
@@ -1505,78 +1822,12 @@ export function createApi({
         'I risultati si correggono solo mentre il GP è in gara: riapri il GP per modificarli.'
       );
       const next = applyClearResult(match, { now: at, by: user.uid });
-      tx.update(P.match(lid, matchId), {
-        g1: next.g1,
-        g2: next.g2,
-        status: next.status,
-        reports: next.reports,
-        adminResult: next.adminResult,
-        confirmedAt: next.confirmedAt,
-        updatedAt: next.updatedAt,
-        updatedBy: next.updatedBy,
-      });
+      tx.update(P.match(lid, matchId), { ...resultFields(next), reports: next.reports });
       return next;
     });
   }
 
-  // ---------------------------------------------------------------------------------------------- tiebreaks and penalties
-
-  /**
-   * Records the sudden-death result of a group of tied pilots of a racing GP (organizers): `order` best→worst.
-   * Replaces the entry with the same pid set (stored sorted); `order` null or empty removes it.
-   * @param {string} lid
-   * @param {number} n
-   * @param {{ pids: string[], order?: string[] | null, note?: string }} args
-   * @returns {Promise<object[]>} the new tiebreaks
-   */
-  async function setTiebreak(lid, n, { pids, order, note = '' } = {}) {
-    const { user, league } = await adminContext(lid);
-    const number = checkGpNumber(n, league.settings);
-    if (
-      !Array.isArray(pids) ||
-      pids.length < 2 ||
-      pids.some((pid) => typeof pid !== 'string' || !ID_PATTERN.test(pid)) ||
-      new Set(pids).size !== pids.length
-    ) {
-      throw apiError('invalid-argument', 'Indica almeno due piloti in parità, ognuno una volta.');
-    }
-    const sorted = [...pids].sort();
-    const remove = order === undefined || order === null || (Array.isArray(order) && order.length === 0);
-    if (
-      !remove &&
-      (!Array.isArray(order) ||
-        order.length !== sorted.length ||
-        new Set(order).size !== order.length ||
-        order.some((pid) => !sorted.includes(pid)))
-    ) {
-      throw apiError('invalid-argument', 'L’ordine dello spareggio deve elencare una volta ciascuno dei piloti in parità.');
-    }
-    const text = cleanText(note);
-    if (text.length > MAX_NOTE) {
-      throw apiError('invalid-argument', `La nota può avere al massimo ${MAX_NOTE} caratteri.`);
-    }
-    const at = now();
-    return db.transaction(async (tx) => {
-      const gp = await tx.get(P.gp(lid, number));
-      if (!gp) throw apiError('not-found', `Il GP ${number} non è ancora stato aperto.`);
-      if (gp.status !== 'racing') {
-        throw apiError('failed-precondition', 'Lo spareggio si inserisce mentre il GP è in gara, prima di concluderlo.');
-      }
-      const pilots = Array.isArray(gp.pilots) ? gp.pilots : [];
-      if (sorted.some((pid) => !pilots.includes(pid))) {
-        throw apiError('invalid-argument', 'Lo spareggio riguarda solo piloti di questo GP.');
-      }
-      const sameSet = (entry) =>
-        !!entry &&
-        Array.isArray(entry.pids) &&
-        entry.pids.length === sorted.length &&
-        [...entry.pids].sort().every((pid, i) => pid === sorted[i]);
-      const tiebreaks = (Array.isArray(gp.tiebreaks) ? gp.tiebreaks : []).filter((e) => !sameSet(e));
-      if (!remove) tiebreaks.push({ pids: sorted, order: [...order], note: text, by: user.uid, at });
-      tx.update(P.gp(lid, number), { tiebreaks });
-      return tiebreaks;
-    });
-  }
+  // ---------------------------------------------------------------------------------------------- penalties
 
   /**
    * Fair-play penalty (organizers): the participant gets 0 points in GP n in both championships. Allowed in
@@ -1638,16 +1889,16 @@ export function createApi({
   // ---------------------------------------------------------------------------------------------- completion
 
   /**
-   * Completes the current GP (organizers): its table must be final, counting only confirmed results unless
-   * `force` (then results reported by one player only count as they are). Disputed results never count, so
-   * they must be corrected or set by an organizer first, forced or not. Freezes `final` (rows with the deck
-   * played and its owner), then opens the next GP (created unless it exists) or finishes the season after the last.
+   * Completes the current GP (organizers): every match of the GP must have its final result (confirmed, or a
+   * forfeit), else failed-precondition listing the matches still without a result, to confirm or disputed
+   * (`err.unfinished = { pending, reported, disputed }`: match ids). Freezes `final` = computeGpResults with
+   * only confirmed results (pilots, decks and teams rows, winners, matchPoints), then opens the next GP (created
+   * unless it exists) or finishes the season after the last.
    * @param {string} lid
    * @param {number} n
-   * @param {{ force?: boolean }} [options]
-   * @returns {Promise<{ pointsTable: number[], rows: object[] }>} the frozen final table
+   * @returns {Promise<object>} the frozen final
    */
-  async function completeGp(lid, n, { force = false } = {}) {
+  async function completeGp(lid, n) {
     const { league } = await adminContext(lid);
     const number = checkGpNumber(n, league.settings);
     const gp = await loadGp(lid, number);
@@ -1665,39 +1916,31 @@ export function createApi({
       loadParticipants(lid),
       loadDecks(lid),
     ]);
-    const matches = allMatches.filter((m) => Number(m.gp) === number);
-    const pilots = Array.isArray(gp.pilots) ? gp.pilots : [];
-    const pointsTable = pointsTableFor(pilots.length, league.settings);
-    const standings = computeGpStandings({
-      pilots,
-      matches,
-      tiebreaks: Array.isArray(gp.tiebreaks) ? gp.tiebreaks : [],
-      pointsTable,
-      onlyConfirmed: !force,
-    });
-    if (!standings.final) {
-      const message = notFinalMessage({ matches, pilots, standings, force: !!force, nameOf: namer(participants) });
-      throw apiError('failed-precondition', message, { standings });
+    const listed = new Set(Array.isArray(gp.pilots) ? gp.pilots : []);
+    const matches = allMatches
+      .filter((m) => Number(m.gp) === number && listed.has(m.p1) && listed.has(m.p2))
+      .sort(byRoundAndTable);
+    if (matches.length === 0) {
+      throw apiError('failed-precondition', `Il GP ${number} non ha partite: avvia di nuovo la gara.`);
     }
-    const ownerOf = new Map(decks.map((d) => [d.id, d.ownerId]));
-    const deckByPilot = gp.deckByPilot && typeof gp.deckByPilot === 'object' ? gp.deckByPilot : {};
-    const final = {
-      pointsTable,
-      rows: standings.rows.map((r) => {
-        const deckId = typeof deckByPilot[r.pid] === 'string' ? deckByPilot[r.pid] : null;
-        return {
-          pid: r.pid,
-          position: r.position,
-          points: r.points,
-          deckId,
-          deckOwnerId: deckId ? ownerOf.get(deckId) || ownerFromDeckId(deckId) : null,
-          matchWins: r.matchWins,
-          matchLosses: r.matchLosses,
-          gameWins: r.gameWins,
-          gameLosses: r.gameLosses,
-        };
-      }),
-    };
+    const open = matches.filter((m) => !isSettled(m));
+    if (open.length > 0) {
+      const groups = {
+        pending: open.filter((m) => m.status !== 'reported' && m.status !== 'disputed'),
+        reported: open.filter((m) => m.status === 'reported'),
+        disputed: open.filter((m) => m.status === 'disputed'),
+      };
+      const head = `Il GP ${number} non si può ancora concludere`;
+      throw apiError('failed-precondition', unfinishedMessage(head, groups, namer(participants)), {
+        unfinished: {
+          pending: groups.pending.map((m) => m.id),
+          reported: groups.reported.map((m) => m.id),
+          disputed: groups.disputed.map((m) => m.id),
+        },
+      });
+    }
+    const results = computeGpResults({ gp, matches, settings: league.settings, onlyConfirmed: true, decks });
+    const { complete, counted, total, ...final } = results;
     const ops = [{ type: 'update', path: P.gp(lid, number), data: { status: 'completed', final, completedAt: SERVER_TIME } }];
     if (number < league.settings.gpCount) {
       const next = await db.getDoc(P.gp(lid, number + 1));
@@ -1740,8 +1983,8 @@ export function createApi({
 
   /**
    * Deletes the league and everything in it (owner only): matches, decklists (ids from the decks'
-   * submissions), GPs, decks, participants, join requests, the invite, then the league itself; finally removes
-   * it from the owner's list of leagues.
+   * submissions), GPs, decks, participants, join requests, the invite, then the league
+   * itself; finally removes it from the owner's list of leagues.
    * @param {string} lid
    * @returns {Promise<void>}
    */
@@ -1759,8 +2002,11 @@ export function createApi({
     const ops = [];
     const del = (path) => ops.push({ type: 'delete', path });
     for (const m of matches) del(P.match(lid, m.id));
+    // Every list version a deck can have: the ones of its receipts, plus one per GP of the season (a list written
+    // without its receipt, outside the app, would otherwise survive the league). Deleting a missing one is a no-op.
     for (const d of decks) {
-      const versions = d.submissions && typeof d.submissions === 'object' ? Object.keys(d.submissions) : [];
+      const versions = new Set(d.submissions && typeof d.submissions === 'object' ? Object.keys(d.submissions) : []);
+      for (let n = 1; n <= league.settings.gpCount; n += 1) versions.add(String(n));
       for (const version of versions) if (/^[1-9]\d*$/.test(version)) del(P.decklist(lid, d.id, version));
     }
     for (const g of gps) del(P.gp(lid, g.id));
@@ -1780,10 +2026,11 @@ export function createApi({
   // ---------------------------------------------------------------------------------------------- live data
 
   /**
-   * Watches a league: merges the listeners on the league document, participants, decks, GPs and matches into
-   * one callback per microtask, `cb({ league, participants, decks, gps, matches })` (gps sorted by number,
-   * league settings normalized), delivered only once all five have reported. A missing league gives `cb(null)`;
-   * the first error stops every listener and gives `cb(null, error)` once.
+   * Watches a league: merges the listeners on the league document, participants, decks, GPs and matches into one
+   * callback per microtask, `cb({ league, participants, decks, gps, matches })` (gps sorted by number, league
+   * settings normalized), delivered only once all five have reported. A missing league gives `cb(null)`; the first
+   * error stops every listener and gives
+   * `cb(null, error)` once.
    * @param {string} lid
    * @param {(data: object | null, error?: Error) => void} cb
    * @returns {() => void} unsubscribe
@@ -1872,10 +2119,13 @@ export function createApi({
     makePick,
     undoLastPick,
     startRace,
+    pairNextRound,
     reportResult,
     adminSetResult,
+    setForfeit,
+    markAbsent,
+    markPresent,
     clearResult,
-    setTiebreak,
     addPenalty,
     removePenalty,
     completeGp,

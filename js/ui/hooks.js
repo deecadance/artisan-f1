@@ -1,6 +1,7 @@
 // Shared hooks + contexts: store access, auth state, hash routing, live league data, actions.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from './preact.js';
 import { loadPool } from '../logic/cards.js';
+import { cardEntries } from '../logic/decklist.js';
 import { effectiveVersion } from '../logic/phases.js';
 import { toast } from './components.js';
 
@@ -139,7 +140,7 @@ export function usePool(sets) {
 
 /**
  * Wraps async actions: shows a spinner flag, toasts errors (Italian messages from the API) and optional success.
- * const [run, busy] = useAction();  run(() => api.makePick(...), { success: 'Mazzo scelto!' })
+ * const [run, busy] = useAction();  run(() => api.startRace(...), { success: 'Si parte!' })
  */
 export function useAction() {
   const [busy, setBusy] = useState(false);
@@ -278,11 +279,37 @@ export function useEffectiveList(deck, gpNumber) {
   return { entry: deck ? lists[deck.id] : null, loading, error, reload };
 }
 
-/** Colour identity of a resolved list ({ main, side }) using the pool → 'WUBRG' subset string. */
+/**
+ * Effective lists of `decks` for GP `gpNumber`, the card pool, `reload()` (fetches failed lists again) and two
+ * accessors: `listOf(deckId)` → the resolved list or null (missing, still hidden or not loaded),
+ * `colorsOf(deckId)` → 'WU' or null.
+ */
+export function useGpLists(decks, gpNumber) {
+  const ctx = useLeague();
+  const { pool } = usePool(ctx.settings.sets);
+  const { lists, loading, reload } = useEffectiveLists(decks, gpNumber);
+  const listOf = (deckId) => {
+    const entry = lists[deckId];
+    return entry && !entry.hidden && entry.list ? entry.list : null;
+  };
+  const colorsOf = (deckId) => listColors(listOf(deckId), pool);
+  return { pool, lists, loading, reload, listOf, colorsOf };
+}
+
+/** Smoothly scrolls to the element with this id (if it is on the page). */
+export function scrollToId(id, block = 'start') {
+  const el = document.getElementById(id);
+  if (el) el.scrollIntoView({ behavior: 'smooth', block });
+}
+
+/**
+ * Colour identity of a resolved list ({ main, side }) using the pool → 'WUBRG' subset string. Runs during render:
+ * malformed entries are skipped (cardEntries).
+ */
 export function listColors(list, pool) {
   if (!list || !pool) return null;
   const seen = new Set();
-  for (const e of list.main || []) {
+  for (const e of cardEntries(list.main)) {
     const card = pool.lookup(e.name);
     if (card && !card.basic) for (const c of card.colors || '') seen.add(c);
   }

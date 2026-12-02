@@ -1,20 +1,18 @@
-// Grand Prix page (#/l/:lid/gp/:n): header with the phase stepper, then the content of the current phase
-// (development here; draft in gp-draft.js; race and results in gp-race.js) and, for organizers, the GP
-// controls (gp-admin.js).
+// Grand Prix page (#/l/:lid/gp/:n): header with the phase stepper (Consegna/Sviluppo → Draft → Gara → Punti), then
+// the content of the current phase (development here; draft in gp-draft.js; race and results in gp-race.js) and,
+// for organizers, the GP controls (gp-admin.js). The phase content and the organizer's panel have an error
+// boundary each, so a render error in the race view leaves the organizer's controls usable.
 import { html } from '../ui/preact.js';
-import { Alert, Badge, Button, Card, Countdown, EmptyState, Fingerprint, Stepper } from '../ui/components.js';
-import { DeckChip, GpStatusBadge, PlayerChip } from '../ui/chips.js';
-import { href, useLeague } from '../ui/hooks.js';
+import { Alert, Badge, Boundary, Button, Card, Countdown, EmptyState, Fingerprint, Stepper } from '../ui/components.js';
+import { DeckChip, GpStatusBadge } from '../ui/chips.js';
+import { href, scrollToId, useLeague } from '../ui/hooks.js';
 import { listProgress } from '../ui/derive.js';
 import { Icon } from '../ui/icons.js';
-import { formatDateTime, plural } from '../ui/format.js';
-import { eligiblePilots } from '../logic/draft.js';
+import { formatDateTime, matchPointsText, plural } from '../ui/format.js';
 import { effectiveVersion } from '../logic/phases.js';
-import { roundRobin } from '../logic/schedule.js';
-import { pointsTableFor } from '../logic/settings.js';
 import { gpSteps } from './overview.js';
-import { DraftSection, scrollToId } from './gp-draft.js';
 import { CompletedSection, RaceSection } from './gp-race.js';
+import { DraftSection } from './gp-draft.js';
 import { AdminPanel } from './gp-admin.js';
 
 /** Planned date of the GP (local 'YYYY-MM-DDTHH:mm') in ms, or null. */
@@ -32,7 +30,7 @@ function GpHeader({ gp }) {
   const prev = ctx.gpByNumber[n - 1];
   const next = ctx.gpByNumber[n + 1];
   const dateMs = gpDateMs(gp);
-  const upcoming = dateMs != null && dateMs > ctx.now && (gp.status === 'development' || gp.status === 'draft');
+  const upcoming = dateMs != null && dateMs > ctx.now && gp.status === 'development';
   return html`<${Card} tone="accent">
     <div class="stack">
       <div class="row-between" style="align-items:flex-start">
@@ -63,7 +61,7 @@ function GpHeader({ gp }) {
 
 /** Public receipt of a deck's list for GP n: status label, badge tone and the submission it refers to. */
 function listStatus(deck, n) {
-  if (deck.active === false) return { label: 'ritirato', tone: 'danger', sub: null, note: 'non entra nel draft' };
+  if (deck.active === false) return { label: 'ritirato', tone: 'danger', sub: null, note: null };
   const subs = deck.submissions || {};
   const own = subs[String(n)];
   if (n === 1) return own ? { label: 'consegnato', tone: 'ok', sub: own } : { label: 'mancante', tone: 'warn', sub: null };
@@ -77,7 +75,10 @@ function listStatus(deck, n) {
   return { label: 'mancante', tone: 'warn', sub: null };
 }
 
-/** Rows of the list-status card, grouped by constructor; in GP 1 also the decks still to be created. */
+/**
+ * Rows of the list-status card, grouped by constructor; in GP 1 also the deck slots still to be created (for
+ * organizers with a link to create them: the constructor's decks on the Mazzi page).
+ */
 function deckRows(ctx, n) {
   const owners = [];
   for (const id of [...ctx.constructors.map((p) => p.id), ...ctx.decks.map((d) => d.ownerId)]) {
@@ -89,8 +90,11 @@ function deckRows(ctx, n) {
     for (const deck of decks) rows.push({ key: deck.id, deck, status: listStatus(deck, n) });
     const p = ctx.participantsById[ownerId];
     if (n === 1 && p && p.isConstructor && p.active !== false) {
-      for (let slot = decks.length + 1; slot <= ctx.settings.decksPerConstructor; slot += 1) {
-        rows.push({ key: `${ownerId}#${slot}`, deck: null, ownerId, slot, status: { label: 'da creare', tone: 'warn', sub: null } });
+      // An organizer's own slots are created from «I miei mazzi», anyone else's from the Mazzi page with ?owner=.
+      const link = ctx.isAdmin ? href('l', ctx.lid, 'mazzi', ownerId === ctx.myPid ? {} : { owner: ownerId }) : null;
+      for (let slot = 1; slot <= ctx.settings.decksPerConstructor; slot += 1) {
+        if (decks.some((d) => Number(d.slot) === slot)) continue;
+        rows.push({ key: `${ownerId}#${slot}`, deck: null, ownerId, slot, link, status: { label: 'da creare', tone: 'warn', sub: null } });
       }
     }
   }
@@ -121,7 +125,7 @@ function PublicationCard({ gp }) {
       html`<${Alert} tone="info" icon="hourglass">Questo GP si prepara dopo la conclusione del GP ${ctx.league.currentGp}.</${Alert}>`}
       ${revealed
         ? html`<${Alert} tone="ok" icon="eye" title="Le liste sono pubbliche" actions=${html`<${Button} variant="primary" icon="cards" href=${decksHref}>Guarda i mazzi</${Button}>`}>
-            <p>Studia i mazzi in gara: il draft comincia quando l’organizzatore lo avvia.</p>
+            <p>Studia i mazzi: il draft comincia quando l’organizzatore lo avvia.</p>
           </${Alert}>`
         : builds &&
           isCurrent &&
@@ -155,7 +159,9 @@ function ListStatusCard({ gp }) {
             return html`<div key=${r.key} class="row-between" style=${`padding:6px 0;border-bottom:1px solid var(--border)${faded ? ';opacity:.6' : ''}`}>
               ${r.deck
                 ? html`<${DeckChip} deckId=${r.deck.id} />`
-                : html`<span class="small"><span class="muted">Mazzo ${r.slot} di </span><strong>${ctx.nameOf(r.ownerId)}</strong></span>`}
+                : r.link
+                  ? html`<a class="small" href=${r.link} title="Crea il mazzo">Mazzo ${r.slot} di <strong>${ctx.nameOf(r.ownerId)}</strong></a>`
+                  : html`<span class="small"><span class="muted">Mazzo ${r.slot} di </span><strong>${ctx.nameOf(r.ownerId)}</strong></span>`}
               <div class="row">
                 <${Badge} tone=${r.status.tone} title=${sub && sub.at ? `Consegnata ${formatDateTime(sub.at)}` : undefined}>${r.status.label}</${Badge}>
                 ${sub && html`<${Fingerprint} value=${sub.fingerprint} />`}
@@ -170,29 +176,21 @@ function ListStatusCard({ gp }) {
   </${Card}>`;
 }
 
-function PilotsAtStartCard({ gp }) {
+/** How the evening works: draft, Swiss rounds, points. */
+function FormatCard({ gp }) {
   const ctx = useLeague();
-  const n = gp.number;
-  const pilots = eligiblePilots({ participants: ctx.participants, gpNumber: n });
-  const count = pilots.length;
-  const rounds = roundRobin(count).length;
-  const points = pointsTableFor(count, ctx.settings);
-  const format =
-    count >= 2
-      ? `${count} piloti: girone all’italiana di ${plural(rounds, 'turno', 'turni')}${count % 2 ? ', a ogni turno uno riposa' : ''}. Punti: ${points.join('-')}.`
-      : 'Servono almeno due piloti per correre.';
-  const orderRule =
-    n === 1
-      ? 'L’ordine di scelta dei mazzi si decide con un tiro di dado (d20).'
-      : 'Nel draft sceglie per primo chi ha meno punti nel campionato piloti; a pari punti chi si è piazzato peggio nell’ultimo GP.';
-  return html`<${Card} title=${`Piloti al via (${count})`} icon="users">
-    <div class="stack-sm">
-      ${count > 0
-        ? html`<div class="row">${pilots.map((pid) => html`<${PlayerChip} key=${pid} pid=${pid} avatar />`)}</div>`
-        : html`<p class="muted mb-0">Ancora nessun pilota.</p>`}
-      <p class="small muted mb-0">${format}</p>
-      <p class="small muted mb-0">${orderRule} Chi è assente può essere escluso quando l’organizzatore avvia il draft.</p>
-    </div>
+  const s = ctx.settings;
+  const order =
+    gp.number === 1
+      ? 'nel GP 1 l’ordine di scelta lo decide il dado'
+      : 'sceglie per primo chi è ultimo nella classifica piloti (a parità decide il dado)';
+  return html`<${Card} title="Come si corre" icon="flag" tone="flat">
+    <ul class="small" style="margin:0;padding-left:20px">
+      <li>Draft: ogni pilota sceglie il mazzo che guiderà; ${order}. Non si sceglie un mazzo già guidato in un GP precedente.</li>
+      <li>Gara: ${plural(s.roundsPerGp, 'turno', 'turni')} alla svizzera, match al meglio di tre game con la sideboard.</li>
+      <li>Punti per match: ${matchPointsText(s.matchPoints)}. Con un numero dispari di piloti uno riposa e vince 2-0.</li>
+      <li>I mazzi che nessuno sceglie non fanno punti in questo GP.</li>
+    </ul>
   </${Card}>`;
 }
 
@@ -200,7 +198,7 @@ function DevelopmentSection({ gp }) {
   return html`
     <${PublicationCard} gp=${gp} />
     <${ListStatusCard} gp=${gp} />
-    <${PilotsAtStartCard} gp=${gp} />
+    <${FormatCard} gp=${gp} />
   `;
 }
 
@@ -218,10 +216,15 @@ export function GpView({ gpNumber }) {
   }
   return html`<div class="stack">
     <${GpHeader} gp=${gp} />
-    ${gp.status === 'development' && html`<${DevelopmentSection} gp=${gp} />`}
-    ${gp.status === 'draft' && html`<${DraftSection} gp=${gp} />`}
-    ${gp.status === 'racing' && html`<${RaceSection} gp=${gp} />`}
-    ${gp.status === 'completed' && html`<${CompletedSection} gp=${gp} />`}
-    ${ctx.isAdmin && html`<${AdminPanel} gp=${gp} />`}
+    <${Boundary} key=${`phase-${n}-${gp.status}`}>
+      ${gp.status === 'development' && html`<${DevelopmentSection} gp=${gp} />`}
+      ${gp.status === 'draft' && html`<${DraftSection} gp=${gp} />`}
+      ${gp.status === 'racing' && html`<${RaceSection} gp=${gp} />`}
+      ${gp.status === 'completed' && html`<${CompletedSection} gp=${gp} />`}
+    </${Boundary}>
+    ${ctx.isAdmin &&
+    html`<${Boundary} key=${`admin-${n}-${gp.status}`} title="Errore inatteso nel pannello organizzatore">
+      <${AdminPanel} gp=${gp} />
+    </${Boundary}>`}
   </div>`;
 }

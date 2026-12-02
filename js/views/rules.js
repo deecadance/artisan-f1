@@ -4,7 +4,8 @@ import { html } from '../ui/preact.js';
 import { Badge, Card, ErrorBox, Loading } from '../ui/components.js';
 import { useAsync } from '../ui/hooks.js';
 import { Icon } from '../ui/icons.js';
-import { DEFAULT_SETTINGS, normalizeSettings, pointsTableFor } from '../logic/settings.js';
+import { DEFAULT_SETTINGS, normalizeSettings } from '../logic/settings.js';
+import { matchPointsText } from '../ui/format.js';
 
 const SET_NAMES = {
   dsk: 'Duskmourn: House of Horror',
@@ -137,19 +138,15 @@ function renderBlock(b, i) {
 
 /* ---------------------------------------------------------------- views */
 
-function pointsText(settings, n) {
-  return pointsTableFor(n, settings).join('-');
-}
-
 /** The values of the settings table, comparable between leagues (missing values = defaults). */
 function settingsKey(settings) {
   const s = normalizeSettings(settings);
-  const rules = [s.gpCount, s.decksPerConstructor, s.minMain, s.maxSide, s.maxCopies, s.maxChanges, [...s.sets].sort()];
-  return JSON.stringify([...rules, pointsTableFor(4, s), pointsTableFor(5, s)]);
+  const rules = [s.gpCount, s.roundsPerGp, s.decksPerConstructor, s.minMain, s.maxSide, s.maxCopies, s.maxChanges, [...s.sets].sort()];
+  return JSON.stringify([...rules, s.matchPoints]);
 }
 
 function LeagueSettings({ league }) {
-  const s = league.settings || {};
+  const s = normalizeSettings(league.settings);
   const differs = settingsKey(s) !== settingsKey(DEFAULT_SETTINGS);
   const note =
     (differs
@@ -159,13 +156,13 @@ function LeagueSettings({ league }) {
   const sets = (s.sets || []).map((code) => SET_NAMES[code] || code.toUpperCase());
   const rows = [
     ['Gran Premi', s.gpCount],
+    ['Turni per GP', `${s.roundsPerGp}, alla svizzera`],
     ['Mazzi per costruttore', s.decksPerConstructor],
     ['Main deck', `almeno ${s.minMain} carte`],
     ['Sideboard', `massimo ${s.maxSide} carte`],
     ['Copie per carta', `massimo ${s.maxCopies} (terre base escluse)`],
     ['Cambi tra un GP e l’altro', `fino a ${s.maxChanges} per mazzo, contati sulle 75`],
-    ['Punti con 4 piloti', pointsText(s, 4)],
-    ['Punti con 5 piloti', pointsText(s, 5)],
+    ['Punti per match', matchPointsText(s.matchPoints)],
     ['Set (comuni e non comuni)', sets.join(', ')],
   ];
   return html`<${Card} title="Impostazioni di questo campionato" icon="sliders" tone="accent">

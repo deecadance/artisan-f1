@@ -1,8 +1,9 @@
-// Decklist display shared by deck pages, the deck editor and the draft room: grouped by card type, mana costs,
+// Decklist display shared by deck pages, the deck editor and the GP pages: grouped by card type, mana costs,
 // card preview (mouse hover; a tap or click opens the card modal), mana curve, stats and version diffs.
 import { html, useEffect, useMemo, useState } from './preact.js';
 import { CATEGORY_LABELS, CATEGORY_ORDER, cardCategory, imageUrl, scryfallSearchUrl } from '../logic/cards.js';
-import { serializeDecklist } from '../logic/decklist.js';
+// api.getDecklist already drops malformed entries; the helpers that run during render skip them too (cardEntries).
+import { cardEntries, serializeDecklist } from '../logic/decklist.js';
 import { Button, ColorPips, CopyButton, ManaCost, Modal } from './components.js';
 import { plural } from './format.js';
 import { Icon } from './icons.js';
@@ -42,12 +43,12 @@ function useClearPreviewOnUnmount() {
 /* ---------------------------------------------------------------- helpers */
 
 /**
- * Groups resolved entries ({ name, qty }) by card category using the pool.
+ * Groups resolved entries ({ name, qty }) by card category using the pool; malformed entries are skipped.
  * @returns {{ key: string, label: string, count: number, entries: Array<{ name, qty, card }> }[]}
  */
 export function groupEntries(entries, pool) {
   const groups = new Map();
-  for (const e of entries || []) {
+  for (const e of cardEntries(entries)) {
     const card = pool ? pool.lookup(e.name) : null;
     const key = card ? cardCategory(card) : 'other';
     if (!groups.has(key)) groups.set(key, []);
@@ -62,10 +63,10 @@ export function groupEntries(entries, pool) {
     });
 }
 
-/** Mana curve buckets of the non-land main deck: [{ label, count }] for 0..6 and 7+. */
+/** Mana curve buckets of the non-land main deck: [{ label, count }] for 0..6 and 7+ (malformed entries skipped). */
 export function manaCurve(main, pool) {
   const buckets = Array.from({ length: 8 }, (_, i) => ({ label: i === 7 ? '7+' : String(i), count: 0 }));
-  for (const e of main || []) {
+  for (const e of cardEntries(main)) {
     const card = pool?.lookup(e.name);
     if (!card || cardCategory(card) === 'land') continue;
     const cmc = Math.min(7, Math.max(0, Math.floor(card.cmc || 0)));
@@ -74,13 +75,13 @@ export function manaCurve(main, pool) {
   return buckets;
 }
 
-/** Quick stats of a list: { creatures, spells, lands, mainCount, sideCount, colors } */
+/** Quick stats of a list: { creatures, spells, lands, mainCount, sideCount, colors } (malformed entries skipped). */
 export function deckStats(list, pool) {
   let creatures = 0;
   let lands = 0;
   let spells = 0;
   const colors = new Set();
-  for (const e of list?.main || []) {
+  for (const e of cardEntries(list?.main)) {
     const card = pool?.lookup(e.name);
     const cat = card ? cardCategory(card) : 'other';
     if (cat === 'land') lands += e.qty;
@@ -88,7 +89,7 @@ export function deckStats(list, pool) {
     else spells += e.qty;
     if (card && !card.basic) for (const c of card.colors || '') colors.add(c);
   }
-  const count = (arr) => (arr || []).reduce((s, e) => s + e.qty, 0);
+  const count = (arr) => cardEntries(arr).reduce((s, e) => s + e.qty, 0);
   return {
     creatures,
     spells,
@@ -216,10 +217,11 @@ export function DeckSummary({ list, pool }) {
   </div>`;
 }
 
-/** "Copia lista" button producing an Arena/Endstep style text export. */
+/** "Copia lista" button producing an Arena/Endstep style text export (the entries DecklistView shows). */
 export function CopyListButton({ list, label = 'Copia lista per Endstep', size = 'sm' }) {
   if (!list) return null;
-  return html`<${CopyButton} text=${serializeDecklist(list)} label=${label} copiedLabel="Lista copiata!" size=${size} />`;
+  const text = serializeDecklist({ main: cardEntries(list.main), side: cardEntries(list.side) });
+  return html`<${CopyButton} text=${text} label=${label} copiedLabel="Lista copiata!" size=${size} />`;
 }
 
 /**

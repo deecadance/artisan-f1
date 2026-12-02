@@ -712,18 +712,18 @@ test('batch: invalid operations are rejected before anything is written', async 
 
 test('transaction: reads, writes atomically and returns the function result', async () => {
   const { db } = setup();
-  await db.setDoc('gps/1', { picks: ['a'], pickedDeckIds: ['d1'] });
+  await db.setDoc('gps/1', { pilots: ['a'], deckIds: ['d1'] });
   const result = await db.transaction(async (tx) => {
     const gp = await tx.get('gps/1');
     const missing = await tx.get('gps/2');
     assert.equal(missing, null);
-    assert.deepEqual(gp, { id: '1', picks: ['a'], pickedDeckIds: ['d1'] });
-    tx.update('gps/1', { picks: [...gp.picks, 'b'], pickedDeckIds: [...gp.pickedDeckIds, 'd2'] });
+    assert.deepEqual(gp, { id: '1', pilots: ['a'], deckIds: ['d1'] });
+    tx.update('gps/1', { pilots: [...gp.pilots, 'b'], deckIds: [...gp.deckIds, 'd2'] });
     tx.set('gps/2', { number: 2 });
-    return gp.picks.length + 1;
+    return gp.pilots.length + 1;
   });
   assert.equal(result, 2);
-  assert.deepEqual(await db.getDoc('gps/1'), { id: '1', picks: ['a', 'b'], pickedDeckIds: ['d1', 'd2'] });
+  assert.deepEqual(await db.getDoc('gps/1'), { id: '1', pilots: ['a', 'b'], deckIds: ['d1', 'd2'] });
   assert.deepEqual(await db.getDoc('gps/2'), { id: '2', number: 2 });
 });
 

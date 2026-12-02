@@ -73,6 +73,21 @@ export function scoreText(g1, g2) {
   return `${g1}–${g2}`;
 }
 
+/** Game difference with its sign: "+3", "−2", "0". */
+export function signed(n) {
+  if (!Number.isFinite(Number(n))) return '0';
+  return n > 0 ? `+${n}` : n < 0 ? `−${Math.abs(n)}` : '0';
+}
+
+/** Labels of the four match results, in the order of settings.matchPoints. */
+export const MATCH_RESULTS = Object.freeze(['2-0', '2-1', '1-2', '0-2']);
+
+/** "2-0: 3 · 2-1: 2 · 1-2: 1 · 0-2: 0" from settings.matchPoints (won 2-0, won 2-1, lost 1-2, lost 0-2). */
+export function matchPointsText(points) {
+  const p = Array.isArray(points) && points.length === 4 ? points : [3, 2, 1, 0];
+  return MATCH_RESULTS.map((label, i) => `${label}: ${p[i]}`).join(' · ');
+}
+
 /** Value for <input type="datetime-local"> from ms (local time). */
 export function toLocalInputValue(ms) {
   if (ms == null) return '';

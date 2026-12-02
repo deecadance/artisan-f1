@@ -1,5 +1,6 @@
 // Organizer tools: invite link, registrations, participants (incl. managed ones and co-organizers),
-// Grand Prix shortcuts, settings and the danger zone. GP-specific controls live on the GP page.
+// Grand Prix shortcuts, settings and the danger zone. GP-specific controls (draft, rounds, absences) live on the GP
+// page.
 import { html, useState } from '../ui/preact.js';
 import {
   Alert,
@@ -21,17 +22,26 @@ import {
 import { GpStatusBadge } from '../ui/chips.js';
 import { href, navigate, useAction, useAsync, useLeague, useStore } from '../ui/hooks.js';
 import { Icon } from '../ui/icons.js';
-import { formatDateTime, joinNames } from '../ui/format.js';
+import { MATCH_RESULTS, formatDateTime, joinNames, matchPointsText } from '../ui/format.js';
+import { normalizeMatchPoints } from '../logic/settings.js';
 
 function inviteUrl(lid, code) {
   return `${location.origin}${location.pathname}#/l/${encodeURIComponent(lid)}/entra/${encodeURIComponent(code)}`;
 }
 
-/** Settings can change only before the season really starts (GP 1 still in development, nothing revealed). */
-function settingsLocked(ctx) {
+/**
+ * Why settings, roles and new constructors are locked, or null: 'started' once the season has started (GP 1 lists
+ * public, or later).
+ */
+function seasonLock(ctx) {
   const gp1 = ctx.gpByNumber[1];
-  return !(ctx.league.currentGp === 1 && gp1 && gp1.status === 'development' && !ctx.isRevealed(gp1));
+  const before = ctx.league.currentGp === 1 && gp1 && gp1.status === 'development' && !ctx.isRevealed(gp1);
+  return before ? null : 'started';
 }
+
+const LOCK_TEXT = {
+  started: 'Le regole non si possono più cambiare: la stagione è iniziata (liste del GP 1 pubblicate).',
+};
 
 /* ---------------------------------------------------------------- invite */
 
@@ -56,6 +66,9 @@ function InviteCard() {
       reload();
     }, { success: 'Nuovo link pronto.' });
   };
+
+  let note = 'Chi entra dopo la pubblicazione delle liste del GP 1 partecipa come solo pilota e corre dal primo draft dopo l’iscrizione.';
+  if (finished) note = 'La stagione è conclusa: chi apre il link può guardare classifiche e risultati, ma non iscriversi.';
 
   return html`<${Card}
     title="Invita i partecipanti"
@@ -88,29 +101,24 @@ function InviteCard() {
         </${Button}>`}
         <${Button} variant="ghost" icon="refresh" disabled=${busy || !code} onClick=${regenerate}>Genera un nuovo link</${Button}>
       </div>
-      <p class="small muted mb-0">
-        ${finished
-          ? 'La stagione è conclusa: chi apre il link può guardare classifiche e risultati, ma non iscriversi.'
-          : 'Chi entra dopo la pubblicazione delle liste del GP 1 partecipa come solo pilota: parte da zero punti e sceglie per primo.'}
-      </p>
+      <p class="small muted mb-0">${note}</p>
     </div>
   </${Card}>`;
 }
 
 /* ---------------------------------------------------------------- participants */
 
+// A managed participant races from the current GP (the API's default first GP).
 function AddManagedModal({ onClose }) {
   const ctx = useLeague();
   const { api } = useStore();
   const [run, busy] = useAction();
-  const gp = ctx.currentGp;
-  const defaultGp = gp && gp.status === 'development' ? ctx.league.currentGp : Math.min(ctx.league.currentGp + 1, ctx.settings.gpCount);
-  const canConstruct = !settingsLocked(ctx);
+  const canConstruct = !seasonLock(ctx);
   const [name, setName] = useState('');
-  const [role, setRole] = useState(canConstruct ? 'both' : 'pilot');
-  const [joinedGp, setJoinedGp] = useState(defaultGp);
+  // As in the invite form, no role is preselected.
+  const [role, setRole] = useState(null);
   const nameId = useFieldId('managed-name');
-  const gpId = useFieldId('managed-gp');
+  const roleHint = canConstruct ? null : 'Le liste del GP 1 sono pubbliche: si può aggiungere solo come «Solo pilota».';
 
   const submit = (e) => {
     e?.preventDefault();
@@ -119,8 +127,12 @@ function AddManagedModal({ onClose }) {
       toast('Scrivi un nome di almeno 2 caratteri.', { tone: 'warn' });
       return;
     }
+    if (canConstruct && role == null) {
+      toast('Scegli il ruolo: «Pilota e costruttore» oppure «Solo pilota».', { tone: 'warn' });
+      return;
+    }
     run(async () => {
-      await api.addManagedParticipant(ctx.lid, { displayName: n, isConstructor: role === 'both', joinedGp: Number(joinedGp) });
+      await api.addManagedParticipant(ctx.lid, { displayName: n, isConstructor: canConstruct && role === 'both' });
       onClose();
     }, { success: `Ora ${n} fa parte del campionato.` });
   };
@@ -132,13 +144,11 @@ function AddManagedModal({ onClose }) {
       <${Button} variant="primary" icon="user-plus" loading=${busy} onClick=${submit}>Aggiungi</${Button}>`}
   >
     <form class="stack" onSubmit=${submit}>
-      <p class="muted mb-0">
-        Per chi non vuole un account: tu consegni i suoi mazzi, scegli per lui nel draft e segni i suoi risultati.
-      </p>
+      <p class="muted mb-0">Per chi non vuole un account: tu consegni i suoi mazzi e segni i suoi risultati.</p>
       <${Field} label="Nome" id=${nameId}>
         <input id=${nameId} class="input" maxlength="40" value=${name} autofocus onInput=${(e) => setName(e.currentTarget.value)} />
       </${Field}>
-      <${Field} label="Ruolo" hint=${canConstruct ? null : 'La stagione è iniziata: si può aggiungere solo come «Solo pilota».'}>
+      <${Field} label="Ruolo" hint=${roleHint}>
         <${Segmented}
           label="Ruolo"
           value=${canConstruct ? role : 'pilot'}
@@ -151,9 +161,7 @@ function AddManagedModal({ onClose }) {
             : [{ value: 'pilot', label: 'Solo pilota' }]}
         />
       </${Field}>
-      <${Field} label="Gioca dal GP" id=${gpId}>
-        <input id=${gpId} class="input" type="number" min="1" max=${ctx.settings.gpCount} value=${joinedGp} onInput=${(e) => setJoinedGp(e.currentTarget.value)} />
-      </${Field}>
+      <p class="small muted mb-0">Gioca senza account: nel draft scegli tu il mazzo al suo posto e inserisci tu i suoi risultati.</p>
     </form>
   </${Modal}>`;
 }
@@ -165,7 +173,7 @@ function ParticipantRow({ p }) {
   const isAdmin = !!p.uid && (ctx.league.adminUids || []).includes(p.uid);
   const isOwner = p.uid && p.uid === ctx.league.ownerUid;
   const decks = ctx.decksByOwner[p.id] || [];
-  const roleLocked = settingsLocked(ctx);
+  const lock = seasonLock(ctx);
 
   const rename = async () => {
     const name = await promptDialog({
@@ -178,8 +186,8 @@ function ParticipantRow({ p }) {
     if (name && name.trim() !== p.displayName) run(() => api.updateParticipant(ctx.lid, p.id, { displayName: name.trim() }), { success: 'Nome aggiornato.' });
   };
 
-  // A pilot-only participant's decks are withdrawn (they could otherwise be drafted and score constructor points);
-  // they come back into play if the participant becomes a constructor again.
+  // A pilot-only participant's decks are withdrawn (they would otherwise enter the draft and score constructor
+  // points); they come back into play if the participant becomes a constructor again.
   const toggleRole = async () => {
     const toConstructor = !p.isConstructor;
     const affected = decks.filter((d) => (toConstructor ? d.active === false : d.active !== false));
@@ -191,12 +199,15 @@ function ParticipantRow({ p }) {
       if (one) message += ` Il suo mazzo ${names} torna in gara.`;
       else if (affected.length) message += ` I suoi mazzi ${names} tornano in gara.`;
     } else {
+      // After the GP 1 reveal the change cannot be undone (a pilot cannot become a constructor any more).
+      const final = lock === 'started';
       message = 'Parteciperà solo al campionato piloti.';
       if (one) {
-        message += ` Il mazzo che ha già creato, ${names}, viene ritirato: non si potrà scegliere nel draft. Se torna costruttore, rientra in gara.`;
+        message += ` Il mazzo che ha già creato, ${names}, viene ritirato: non entrerà nel draft.${final ? '' : ' Se torna costruttore, rientra in gara.'}`;
       } else if (affected.length) {
-        message += ` I mazzi che ha già creato, ${names}, vengono ritirati: non si potranno scegliere nel draft. Se torna costruttore, rientrano in gara.`;
+        message += ` I mazzi che ha già creato, ${names}, vengono ritirati: non entreranno nel draft.${final ? '' : ' Se torna costruttore, rientrano in gara.'}`;
       }
+      if (final) message += ' Le liste del GP 1 sono già pubbliche: non potrà più tornare costruttore.';
     }
     const ok = await confirmDialog({
       title: toConstructor ? `${p.displayName} diventa costruttore?` : `${p.displayName} diventa solo pilota?`,
@@ -217,11 +228,27 @@ function ParticipantRow({ p }) {
 
   const toggleActive = async () => {
     const deactivate = p.active !== false;
+    let message;
+    if (deactivate) {
+      if (p.isConstructor) {
+        // Withdrawing changes only `active`: the role and the decks stay (unlike the switch to pilot-only).
+        const roleButton = lock === 'started' ? 'Rendi solo pilota' : 'Cambia ruolo';
+        const ownDecks = decks.filter((d) => d.active !== false);
+        // The role button is icon-only (two arrows): its name is only a tooltip, so the dialog describes it.
+        const how = `con il pulsante con le due frecce nella sua riga («${roleButton}»)`;
+        message = ownDecks.length
+          ? `Non entra più nel draft dei prossimi GP, ma resta costruttore: compare nella classifica costruttori e i suoi mazzi restano nel draft (le loro liste può consegnarle solo un organizzatore). Se non costruirà, cambia invece il suo ruolo in solo pilota ${how}: i suoi mazzi escono di gara.`
+          : `Non entra più nel draft dei prossimi GP, ma resta costruttore e compare nella classifica costruttori. Se non costruirà, cambia invece il suo ruolo in solo pilota ${how}.`;
+      } else {
+        message = 'Non entra più nel draft dei prossimi GP.';
+      }
+      message += ' I punti già fatti restano in classifica; in una gara già partita usa «Segna assente» nella pagina del GP.';
+    } else {
+      message = 'Torna a partecipare: entra nel draft dei prossimi GP.';
+    }
     const ok = await confirmDialog({
       title: deactivate ? `Ritirare ${p.displayName}?` : `Riattivare ${p.displayName}?`,
-      message: deactivate
-        ? 'Non entrerà più nei prossimi draft. I punti già fatti restano in classifica.'
-        : 'Tornerà a partecipare dai prossimi draft.',
+      message,
       confirmLabel: deactivate ? 'Ritira' : 'Riattiva',
       danger: deactivate,
     });
@@ -240,6 +267,23 @@ function ParticipantRow({ p }) {
     });
     if (ok) run(() => api.updateLeague(ctx.lid, { adminUids: next }), { success: 'Organizzatori aggiornati.' });
   };
+
+  // Once the GP 1 lists are public a constructor can still become pilot-only, not the reverse.
+  const canToggleRole = !lock || (lock === 'started' && p.isConstructor);
+  let roleTitle = 'Cambia ruolo';
+  if (lock && !p.isConstructor) roleTitle = 'Dopo la pubblicazione delle liste del GP 1 un pilota non può più diventare costruttore';
+  else if (lock) roleTitle = 'Rendi solo pilota';
+
+  // The organizer delivers the decks of managed constructors; for a constructor with their own account who still
+  // misses some decks they can create them (late decks, REGOLAMENTO «Mazzi consegnati in ritardo»).
+  const missingDecks =
+    !p.managed &&
+    p.isConstructor &&
+    p.id !== ctx.myPid &&
+    p.active !== false &&
+    ctx.league.status === 'active' &&
+    decks.filter((d) => d.active !== false).length < ctx.settings.decksPerConstructor;
+  const decksVerb = p.managed && p.isConstructor ? 'Gestisci' : missingDecks ? 'Crea' : null;
 
   return html`<tr style=${p.active === false ? 'opacity:.6' : ''}>
     <td>
@@ -265,14 +309,20 @@ function ParticipantRow({ p }) {
           size="sm"
           variant="ghost"
           icon="swap"
-          title=${roleLocked ? 'Il ruolo si può cambiare solo prima della pubblicazione delle liste del GP 1' : 'Cambia ruolo'}
+          title=${roleTitle}
           aria-label=${`Cambia ruolo di ${p.displayName}`}
-          disabled=${busy || roleLocked}
+          disabled=${busy || !canToggleRole}
           onClick=${toggleRole}
         />
-        ${p.managed &&
-        p.isConstructor &&
-        html`<${Button} size="sm" variant="ghost" icon="cards" title="Gestisci i suoi mazzi" aria-label=${`Mazzi di ${p.displayName}`} href=${href('l', ctx.lid, 'mazzi', { owner: p.id })} />`}
+        ${decksVerb &&
+        html`<${Button}
+          size="sm"
+          variant="ghost"
+          icon="cards"
+          title=${`${decksVerb} i suoi mazzi`}
+          aria-label=${`${decksVerb} i mazzi di ${p.displayName}`}
+          href=${href('l', ctx.lid, 'mazzi', { owner: p.id })}
+        />`}
         ${ctx.isOwner &&
         p.uid &&
         !isOwner &&
@@ -299,16 +349,18 @@ function ParticipantsAdminCard() {
     icon="users"
     actions=${html`<${Button} size="sm" icon="user-plus" onClick=${() => setAdding(true)}>Aggiungi gestito</${Button}>`}
   >
-    ${ctx.participants.length === 0
-      ? html`<p class="muted">Ancora nessun iscritto. Manda il link d’invito!</p>`
-      : html`<div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr><th>Partecipante</th><th>Ruolo</th><th>Stato</th><th>Mazzi</th><th class="right">Azioni</th></tr>
-            </thead>
-            <tbody>${ctx.participants.map((p) => html`<${ParticipantRow} key=${p.id} p=${p} />`)}</tbody>
-          </table>
-        </div>`}
+    <div class="stack-sm">
+      ${ctx.participants.length === 0
+        ? html`<p class="muted">Ancora nessun iscritto. Manda il link d’invito!</p>`
+        : html`<div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Partecipante</th><th>Ruolo</th><th>Stato</th><th>Mazzi</th><th class="right">Azioni</th></tr>
+              </thead>
+              <tbody>${ctx.participants.map((p) => html`<${ParticipantRow} key=${p.id} p=${p} />`)}</tbody>
+            </table>
+          </div>`}
+    </div>
     ${adding && html`<${AddManagedModal} onClose=${() => setAdding(false)} />`}
   </${Card}>`;
 }
@@ -319,23 +371,25 @@ function GpAdminCard() {
   const ctx = useLeague();
   const numbers = Array.from({ length: ctx.settings.gpCount }, (_, i) => i + 1);
   return html`<${Card} title="Gran Premi" icon="flag">
-    <p class="small muted">Draft, gara, risultati, spareggi e penalità si gestiscono dalla pagina di ogni GP.</p>
-    <div class="table-wrap">
-      <table class="table table-compact">
-        <thead><tr><th>GP</th><th>Stato</th><th>Data</th><th>Pubblicazione liste</th><th></th></tr></thead>
-        <tbody>
-          ${numbers.map((n) => {
-            const gp = ctx.gpByNumber[n];
-            return html`<tr key=${n}>
-              <td class="strong">GP ${n}</td>
-              <td>${gp ? html`<${GpStatusBadge} status=${gp.status} number=${n} />` : html`<span class="muted small">non ancora aperto</span>`}</td>
-              <td class="small">${gp?.date ? formatDateTime(new Date(gp.date).getTime()) : '—'}</td>
-              <td class="small">${gp?.revealAt ? formatDateTime(gp.revealAt) : '—'}</td>
-              <td class="right">${gp && html`<${Button} size="sm" icon="chevron-right" href=${href('l', ctx.lid, 'gp', n)}>Gestisci</${Button}>`}</td>
-            </tr>`;
-          })}
-        </tbody>
-      </table>
+    <div class="stack">
+      <p class="small muted mb-0">Draft, turni, risultati, assenze e penalità si gestiscono dalla pagina di ogni GP.</p>
+      <div class="table-wrap">
+        <table class="table table-compact">
+          <thead><tr><th>GP</th><th>Stato</th><th>Data</th><th>Pubblicazione liste</th><th></th></tr></thead>
+          <tbody>
+            ${numbers.map((n) => {
+              const gp = ctx.gpByNumber[n];
+              return html`<tr key=${n}>
+                <td class="strong">GP ${n}</td>
+                <td>${gp ? html`<${GpStatusBadge} status=${gp.status} number=${n} />` : html`<span class="muted small">non ancora aperto</span>`}</td>
+                <td class="small">${gp?.date ? formatDateTime(new Date(gp.date).getTime()) : '—'}</td>
+                <td class="small">${gp?.revealAt ? formatDateTime(gp.revealAt) : '—'}</td>
+                <td class="right">${gp && html`<${Button} size="sm" icon="chevron-right" href=${href('l', ctx.lid, 'gp', n)}>Gestisci</${Button}>`}</td>
+              </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   </${Card}>`;
 }
@@ -345,36 +399,72 @@ function GpAdminCard() {
 function NumberInput({ label, value, onChange, min, max, disabled }) {
   const id = useFieldId('setting');
   return html`<${Field} label=${label} id=${id}>
-    <input id=${id} class="input" type="number" min=${min} max=${max} value=${value} disabled=${disabled} onInput=${(e) => onChange(e.currentTarget.value)} />
+    <input id=${id} class="input" type="number" inputmode="numeric" min=${min} max=${max} value=${value} disabled=${disabled} onInput=${(e) => onChange(e.currentTarget.value)} />
   </${Field}>`;
 }
+
+/** Labels of the four match points inputs, in the order of settings.matchPoints. */
+const MATCH_POINT_LABELS = ['Vittoria 2-0', 'Vittoria 2-1', 'Sconfitta 1-2', 'Sconfitta 0-2'];
+
+/**
+ * The four match points typed in a form, or null when they are not 4 integers from 0 to 1000, from the highest to
+ * the lowest (the rule of normalizeMatchPoints).
+ * @param {Array<string|number>} values
+ * @returns {number[] | null}
+ */
+export function parseMatchPoints(values) {
+  const numbers = values.map((v) => (String(v).trim() === '' ? NaN : Number(v)));
+  if (numbers.some((v) => !Number.isInteger(v))) return null;
+  const normalized = normalizeMatchPoints(numbers);
+  return normalized.every((v, i) => v === numbers[i]) ? numbers : null;
+}
+
+/** «Punti per match» inputs (2-0, 2-1, 1-2, 0-2). */
+export function MatchPointsFields({ values, onChange, disabled, error }) {
+  return html`<div class="stack-sm">
+    <div class="field-label">Punti per match</div>
+    <div class="grid-4">
+      ${MATCH_RESULTS.map(
+        (result, i) => html`<${NumberInput}
+          key=${result}
+          label=${MATCH_POINT_LABELS[i]}
+          value=${values[i]}
+          min="0"
+          max="1000"
+          disabled=${disabled}
+          onChange=${(v) => onChange(values.map((x, j) => (j === i ? v : x)))}
+        />`
+      )}
+    </div>
+    ${error
+      ? html`<div class="field-error">${error}</div>`
+      : html`<div class="field-hint">Ogni match dà punti a entrambi i piloti, dal più alto (vittoria 2-0) al più basso (sconfitta 0-2). Le sconfitte a tavolino valgono 0-2.</div>`}
+  </div>`;
+}
+
+const MATCH_POINTS_ERROR = 'Servono 4 numeri interi da 0 a 1000, dal più alto al più basso (es. 3, 2, 1, 0).';
 
 function SettingsCard() {
   const ctx = useLeague();
   const { api } = useStore();
   const [run, busy] = useAction();
   const s = ctx.settings;
-  const locked = settingsLocked(ctx);
+  const lock = seasonLock(ctx);
+  const locked = !!lock;
   const [name, setName] = useState(ctx.league.name);
   const [form, setForm] = useState({
     gpCount: s.gpCount,
+    roundsPerGp: s.roundsPerGp,
     decksPerConstructor: s.decksPerConstructor,
     minMain: s.minMain,
     maxSide: s.maxSide,
     maxCopies: s.maxCopies,
     maxChanges: s.maxChanges,
-    points4: (s.pointsByPilots?.['4'] || []).join(', '),
-    points5: (s.pointsByPilots?.['5'] || []).join(', '),
+    matchPoints: [...(s.matchPoints || [3, 2, 1, 0])].map(String),
   });
+  const [pointsError, setPointsError] = useState(null);
   const set = (k) => (v) => setForm((f) => ({ ...f, [k]: v }));
   const nameId = useFieldId('league-name');
-  const p4Id = useFieldId('p4');
-  const p5Id = useFieldId('p5');
-
-  const parse = (text, n) => {
-    const v = String(text).split(/[\s,;-]+/).filter(Boolean).map(Number);
-    return v.length === n && v.every((x) => Number.isInteger(x) && x >= 0) ? v : null;
-  };
 
   const saveName = () => {
     const n = name.trim();
@@ -386,23 +476,23 @@ function SettingsCard() {
   };
 
   const saveSettings = () => {
-    const p4 = parse(form.points4, 4);
-    const p5 = parse(form.points5, 5);
-    if (!p4 || !p5) {
-      toast('Punti: servono 4 e 5 numeri interi (es. 10, 6, 3, 1).', { tone: 'warn' });
+    const matchPoints = parseMatchPoints(form.matchPoints);
+    setPointsError(matchPoints ? null : MATCH_POINTS_ERROR);
+    if (!matchPoints) {
+      toast(`Punti per match: ${MATCH_POINTS_ERROR.charAt(0).toLowerCase()}${MATCH_POINTS_ERROR.slice(1)}`, { tone: 'warn' });
       return;
     }
     const settings = {
-      ...s,
       gpCount: Number(form.gpCount),
+      roundsPerGp: Number(form.roundsPerGp),
       decksPerConstructor: Number(form.decksPerConstructor),
       minMain: Number(form.minMain),
       maxSide: Number(form.maxSide),
       maxCopies: Number(form.maxCopies),
       maxChanges: Number(form.maxChanges),
-      pointsByPilots: { ...(s.pointsByPilots || {}), 3: p4.slice(0, 3), 4: p4, 5: p5 },
+      sets: [...(s.sets || [])],
+      matchPoints,
     };
-    settings.pointsByPilots = Object.fromEntries(Object.entries(settings.pointsByPilots).map(([k, v]) => [String(k), v]));
     run(() => api.updateLeague(ctx.lid, { settings }), { success: 'Impostazioni salvate.' });
   };
 
@@ -414,26 +504,21 @@ function SettingsCard() {
         </${Field}>
         <${Button} icon="check" loading=${busy} disabled=${name.trim() === ctx.league.name} onClick=${saveName}>Salva nome</${Button}>
       </div>
-      ${locked &&
-      html`<${Alert} tone="info">Le regole non si possono più cambiare: la stagione è iniziata (liste del GP 1 pubblicate).</${Alert}>`}
+      ${locked && html`<${Alert} tone="info" icon="lock">${LOCK_TEXT[lock]}</${Alert}>`}
       <div class="grid-3">
         <${NumberInput} label="Gran Premi" value=${form.gpCount} min="1" max="12" disabled=${locked} onChange=${set('gpCount')} />
+        <${NumberInput} label="Turni per GP (svizzera)" value=${form.roundsPerGp} min="1" max="10" disabled=${locked} onChange=${set('roundsPerGp')} />
         <${NumberInput} label="Mazzi per costruttore" value=${form.decksPerConstructor} min="1" max="4" disabled=${locked} onChange=${set('decksPerConstructor')} />
         <${NumberInput} label="Cambi per mazzo tra GP" value=${form.maxChanges} min="0" max="30" disabled=${locked} onChange=${set('maxChanges')} />
         <${NumberInput} label="Main deck minimo" value=${form.minMain} min="20" max="100" disabled=${locked} onChange=${set('minMain')} />
         <${NumberInput} label="Sideboard massima" value=${form.maxSide} min="0" max="30" disabled=${locked} onChange=${set('maxSide')} />
         <${NumberInput} label="Copie massime per carta" value=${form.maxCopies} min="1" max="20" disabled=${locked} onChange=${set('maxCopies')} />
       </div>
-      <div class="grid-2">
-        <${Field} label="Punti con 4 piloti" id=${p4Id}>
-          <input id=${p4Id} class="input" value=${form.points4} disabled=${locked} onInput=${(e) => set('points4')(e.currentTarget.value)} />
-        </${Field}>
-        <${Field} label="Punti con 5 piloti" id=${p5Id}>
-          <input id=${p5Id} class="input" value=${form.points5} disabled=${locked} onInput=${(e) => set('points5')(e.currentTarget.value)} />
-        </${Field}>
-      </div>
+      <${MatchPointsFields} values=${form.matchPoints} onChange=${set('matchPoints')} disabled=${locked} error=${pointsError} />
       <div class="row-between">
-        <span class="small muted">Set: ${(s.sets || []).map((x) => x.toUpperCase()).join(', ')} (comuni e non comuni)</span>
+        <span class="small muted">
+          Set: ${(s.sets || []).map((x) => x.toUpperCase()).join(', ')} (comuni e non comuni)${locked ? ` · punti per match ${matchPointsText(s.matchPoints)}` : ''}
+        </span>
         ${!locked && html`<${Button} variant="primary" icon="check" loading=${busy} onClick=${saveSettings}>Salva impostazioni</${Button}>`}
       </div>
     </div>
@@ -475,7 +560,7 @@ export function AdminView() {
   const ctx = useLeague();
   return html`<div class="stack">
     ${ctx.league.status === 'finished' &&
-    html`<${Alert} tone="ok" title="Stagione conclusa">I titoli sono stati assegnati. Puoi ancora correggere risultati e penalità dalle pagine dei GP (riaprendo l’ultimo).</${Alert}>`}
+    html`<${Alert} tone="ok" title="Stagione conclusa">I titoli sono stati assegnati. Puoi ancora correggere risultati, assenze e penalità dalle pagine dei GP (riaprendo l’ultimo).</${Alert}>`}
     <${InviteCard} />
     <${ParticipantsAdminCard} />
     <${GpAdminCard} />

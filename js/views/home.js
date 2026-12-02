@@ -1,12 +1,14 @@
 // Entry views: landing / my championships, sign-in, create a championship, join through an invite link.
 import { html, useEffect, useState } from '../ui/preact.js';
 import { Alert, Avatar, Badge, Button, Card, Checkbox, EmptyState, ErrorBox, Field, Loading, PageHead, Segmented, toast, useFieldId } from '../ui/components.js';
-import { href, navigate, useAction, useAsync, useLeagueData, useStore, useUser } from '../ui/hooks.js';
+import { href, navigate, useAction, useAsync, useLeagueData, useNow, useStore, useUser } from '../ui/hooks.js';
 import { Icon } from '../ui/icons.js';
 import { joinNames, plural } from '../ui/format.js';
 import { DEFAULT_SETTINGS } from '../logic/settings.js';
+import { isRevealed } from '../logic/phases.js';
 import { loadPool } from '../logic/cards.js';
 import { seedDemoLeague } from '../store/demo-seed.js';
+import { MatchPointsFields, parseMatchPoints } from './admin.js';
 
 const NEXT_KEY = 'af1.nextAfterLogin';
 
@@ -30,11 +32,21 @@ function takeNext() {
 
 /* ---------------------------------------------------------------- home */
 
+const [WIN_20, WIN_21, LOSS_12] = DEFAULT_SETTINGS.matchPoints;
+
 const STEPS = [
-  { icon: 'cards', title: 'Consegna', text: 'Ogni costruttore consegna due mazzi Artisan (DSK, DFT, EOE). Le liste restano nascoste fino alla pubblicazione.' },
-  { icon: 'dice', title: 'Draft', text: 'A ogni Gran Premio ogni pilota sceglie il mazzo da guidare, anche uno dei propri. L’ultimo in classifica sceglie per primo.' },
-  { icon: 'swords', title: 'Gara', text: 'Girone all’italiana al meglio di tre game, su Endstep. I risultati si segnano dal telefono.' },
-  { icon: 'trophy', title: 'Punti', text: '10-6-3-1 al pilota e gli stessi punti al costruttore del mazzo. Dopo quattro GP si assegnano i due titoli.' },
+  { icon: 'cards', title: 'Consegna', text: 'Ogni scuderia consegna due mazzi Artisan (DSK, DFT, EOE). Le liste restano nascoste fino alla pubblicazione.' },
+  {
+    icon: 'dice',
+    title: 'Draft',
+    text: 'A ogni Gran Premio i piloti scelgono a turno il mazzo da guidare, a partire dall’ultimo in classifica. Nessuno può riprendere un mazzo che ha già guidato.',
+  },
+  { icon: 'swords', title: 'Gara', text: 'Turni alla svizzera al meglio di tre game, su Endstep. I risultati si segnano dal telefono; chi è assente perde a tavolino.' },
+  {
+    icon: 'trophy',
+    title: 'Punti',
+    text: `${WIN_20} punti per un 2-0, ${WIN_21} per un 2-1, ${LOSS_12} per un 1-2, al pilota e al costruttore del mazzo; i mazzi che nessuno sceglie non fanno punti. Alla fine della stagione si assegnano i due titoli.`,
+  },
 ];
 
 function Landing() {
@@ -43,8 +55,8 @@ function Landing() {
     <section class="hero">
       <h1>Campionato Artisan <span class="accent">F1</span></h1>
       <p>
-        Ogni partecipante è pilota e costruttore: consegna due mazzi, a ogni Gran Premio sceglie quale guidare e corre per due
-        titoli, il campionato piloti e quello costruttori.
+        Le scuderie costruiscono i mazzi, i piloti li guidano: a ogni Gran Premio si sceglie il mazzo nel draft e si gioca un torneo
+        alla svizzera. Si corre per due titoli: il campionato piloti, per tutti, e quello costruttori, per chi costruisce i mazzi.
       </p>
       <div class="row" style="margin-top:18px">
         <${Button} variant="primary" size="lg" icon="login" href=${href('accedi')}>
@@ -57,7 +69,7 @@ function Landing() {
       ${STEPS.map(
         (s, i) => html`<${Card} key=${s.title}>
           <div class="stack-sm">
-            <div class="row"><span class="dice">${i + 1}</span><h3 class="mb-0">${s.title}</h3><${Icon} name=${s.icon} /></div>
+            <div class="row"><span class="num-badge">${i + 1}</span><h3 class="mb-0">${s.title}</h3><${Icon} name=${s.icon} /></div>
             <p class="muted mb-0">${s.text}</p>
           </div>
         </${Card}>`
@@ -117,13 +129,17 @@ function LeagueList() {
     ${mode === 'demo' &&
     html`<${Card} title="Campionato di esempio" icon="star" tone="flat">
       <p class="muted">
-        Crea in un attimo un campionato con quattro piloti (Anna, Bruno, Carla e Dario) e otto mazzi legali, per provare
-        tutto il flusso. Dal menu utente puoi poi giocare come uno qualsiasi di loro.
+        Crea in un attimo un campionato con sei piloti, per provare tutto il flusso: Anna, Bruno, Carla e Dario sono costruttori
+        con otto mazzi legali, Elena e Fabio solo piloti. Dal menu utente puoi poi giocare come uno qualsiasi di loro.
       </p>
       <div class="row">
         <${Button} icon="play" loading=${busy} onClick=${() => seed('start')}>Inizio stagione</${Button}>
         <${Button} icon="flag" loading=${busy} onClick=${() => seed('midseason')}>Dopo il primo GP</${Button}>
       </div>
+      <p class="small muted mb-0" style="margin-top:10px">
+        «Inizio stagione»: liste del GP 1 pubbliche, il draft si può avviare. «Dopo il primo GP»: il GP 1 è concluso e il GP 2 è in
+        sviluppo.
+      </p>
     </${Card}>`}
   </div>`;
 }
@@ -249,15 +265,6 @@ export function SignInView({ next }) {
 
 /* ---------------------------------------------------------------- create */
 
-function parsePoints(text, n) {
-  const values = String(text)
-    .split(/[\s,;-]+/)
-    .filter(Boolean)
-    .map(Number);
-  if (values.length !== n || values.some((v) => !Number.isInteger(v) || v < 0)) return null;
-  return values;
-}
-
 function NumberField({ label, hint, value, onChange, min, max }) {
   const id = useFieldId('num');
   return html`<${Field} label=${label} hint=${hint} id=${id}>
@@ -281,16 +288,13 @@ export function CreateLeagueView() {
     maxSide: d.maxSide,
     maxCopies: d.maxCopies,
     maxChanges: d.maxChanges,
-    points4: (d.pointsByPilots['4'] || []).join(', '),
-    points5: (d.pointsByPilots['5'] || []).join(', '),
+    matchPoints: [...d.matchPoints].map(String),
     sets: (d.sets || []).join(', '),
   });
   const [errors, setErrors] = useState({});
   const set = (key) => (value) => setForm((f) => ({ ...f, [key]: value }));
   const nameId = useFieldId('league-name');
   const dnId = useFieldId('display-name');
-  const p4Id = useFieldId('p4');
-  const p5Id = useFieldId('p5');
   const setsId = useFieldId('sets');
 
   const submit = (e) => {
@@ -299,10 +303,8 @@ export function CreateLeagueView() {
     const name = form.name.trim();
     if (name.length < 3) errs.name = 'Dai al campionato un nome di almeno 3 caratteri.';
     if (form.organizerPlays && form.displayName.trim().length < 2) errs.displayName = 'Scrivi il nome con cui ti vedranno gli altri.';
-    const p4 = parsePoints(form.points4, 4);
-    const p5 = parsePoints(form.points5, 5);
-    if (!p4) errs.points4 = 'Servono 4 numeri interi, es. 10, 6, 3, 1.';
-    if (!p5) errs.points5 = 'Servono 5 numeri interi, es. 10, 6, 3, 1, 0.';
+    const matchPoints = parseMatchPoints(form.matchPoints);
+    if (!matchPoints) errs.matchPoints = 'Servono 4 numeri interi da 0 a 1000, dal più alto al più basso (es. 3, 2, 1, 0).';
     const sets = form.sets
       .split(/[\s,;]+/)
       .map((s) => s.trim().toLowerCase())
@@ -310,8 +312,6 @@ export function CreateLeagueView() {
     if (!sets.length || sets.some((s) => !/^[a-z0-9]{3,6}$/.test(s))) errs.sets = 'Usa i codici Scryfall dei set, es. dsk, dft, eoe.';
     setErrors(errs);
     if (Object.keys(errs).length) return;
-    const pointsByPilots = { ...d.pointsByPilots, 4: p4, 5: p5 };
-    pointsByPilots['3'] = p4.slice(0, 3);
     const settings = {
       gpCount: Number(form.gpCount),
       decksPerConstructor: Number(form.decksPerConstructor),
@@ -320,7 +320,7 @@ export function CreateLeagueView() {
       maxCopies: Number(form.maxCopies),
       maxChanges: Number(form.maxChanges),
       sets,
-      pointsByPilots: Object.fromEntries(Object.entries(pointsByPilots).map(([k, v]) => [String(k), v])),
+      matchPoints,
     };
     run(async () => {
       const lid = await api.createLeague({
@@ -376,14 +376,7 @@ export function CreateLeagueView() {
             <${NumberField} label="Sideboard massima" value=${form.maxSide} min="0" max="30" onChange=${set('maxSide')} />
             <${NumberField} label="Copie massime" hint="Terre base escluse" value=${form.maxCopies} min="1" max="20" onChange=${set('maxCopies')} />
           </div>
-          <div class="grid-2">
-            <${Field} label="Punti con 4 piloti" id=${p4Id} error=${errors.points4}>
-              <input id=${p4Id} class="input" value=${form.points4} onInput=${(e) => set('points4')(e.currentTarget.value)} />
-            </${Field}>
-            <${Field} label="Punti con 5 piloti" id=${p5Id} error=${errors.points5}>
-              <input id=${p5Id} class="input" value=${form.points5} onInput=${(e) => set('points5')(e.currentTarget.value)} />
-            </${Field}>
-          </div>
+          <${MatchPointsFields} values=${form.matchPoints} onChange=${set('matchPoints')} error=${errors.matchPoints} />
           <${Field}
             label="Set (comuni e non comuni)"
             id=${setsId}
@@ -410,8 +403,11 @@ export function JoinView({ lid, code }) {
   const { data, error, loading } = useLeagueData(lid);
   const [run, busy] = useAction();
   const [displayName, setDisplayName] = useState(user?.displayName || '');
-  const [role, setRole] = useState('both');
+  // No role is preselected: whoever only wants to play must not become a constructor by a distracted tap.
+  const [role, setRole] = useState(null);
   const dnId = useFieldId('join-name');
+  // Re-renders while the form is open: once the GP 1 publication time passes, only «Solo pilota» is offered.
+  useNow(15000);
 
   // A different account (sign-in, or a demo user switch) starts from its own name.
   useEffect(() => {
@@ -429,8 +425,10 @@ export function JoinView({ lid, code }) {
   const { league, participants, gps } = data;
   const isMember = !!user && participants.some((p) => p.id === user.uid);
   const gp = gps.find((g) => g.number === league.currentGp);
-  const canBeConstructor = league.currentGp === 1 && gp?.status === 'development' && !(gp?.revealAt && Date.now() >= gp.revealAt);
-  const effectiveRole = canBeConstructor ? role : 'pilot';
+  // As api.joinLeague: a constructor only in GP 1 before its lists are public.
+  const canBeConstructor = league.currentGp === 1 && gp?.status === 'development' && !isRevealed(gp, Date.now());
+  const chooseRole = canBeConstructor;
+  const effectiveRole = chooseRole ? role : 'pilot';
   const others = participants
     .filter((p) => p.active !== false)
     .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0) || String(a.displayName).localeCompare(String(b.displayName), 'it'))
@@ -443,15 +441,37 @@ export function JoinView({ lid, code }) {
       toast('Scrivi il nome con cui ti vedranno gli altri (almeno 2 caratteri).', { tone: 'warn' });
       return;
     }
+    if (effectiveRole == null) {
+      toast('Scegli come partecipi: «Pilota e costruttore» oppure «Solo pilota».', { tone: 'warn' });
+      return;
+    }
+    const wantsToBuild = effectiveRole === 'both';
     run(async () => {
-      await api.joinLeague(lid, code, { displayName: name, isConstructor: effectiveRole === 'both' });
+      await api.joinLeague(lid, code, { displayName: name, isConstructor: wantsToBuild });
+      // joinLeague stores a constructor only while the GP 1 lists are not public (its own clock, api.now()): the
+      // publication time may have passed just before the form was sent.
+      const downgraded = wantsToBuild && isRevealed(gp, api.now());
       navigate(href('l', lid));
-      toast(`Ti diamo il benvenuto nel campionato, ${name}!`, { tone: 'ok' });
+      if (downgraded) {
+        toast(`Ti diamo il benvenuto nel campionato, ${name}! Le liste del GP 1 sono appena state pubblicate: partecipi come solo pilota.`, {
+          tone: 'warn',
+          timeout: 9000,
+        });
+      } else {
+        toast(`Ti diamo il benvenuto nel campionato, ${name}!`, { tone: 'ok' });
+      }
     });
   };
 
   const watch = html`<${Button} href=${href('l', lid)}>Guarda il campionato</${Button}>`;
   const decks = plural(league.settings?.decksPerConstructor ?? DEFAULT_SETTINGS.decksPerConstructor, 'mazzo', 'mazzi');
+  let roleHint;
+  if (!canBeConstructor) roleHint = 'Le liste del GP 1 sono già pubbliche: entri come solo pilota e a ogni GP scegli nel draft il mazzo da guidare.';
+  else if (effectiveRole === 'both') roleHint = `Consegnerai ${decks} per la tua scuderia e correrai per entrambi i titoli.`;
+  else if (effectiveRole === 'pilot') roleHint = 'Giochi solo per il campionato piloti: a ogni GP scegli nel draft il mazzo da guidare.';
+  else {
+    roleHint = `Scegli «Pilota e costruttore» se costruirai ${decks} per una scuderia (corri per entrambi i titoli), «Solo pilota» se vuoi solo giocare (corri per il campionato piloti).`;
+  }
   let body;
   if (isMember) {
     body = html`<${Alert}
@@ -470,7 +490,7 @@ export function JoinView({ lid, code }) {
   } else if (!user) {
     body = html`<${Card} tone="accent">
       <div class="stack-sm">
-        <p class="mb-0">Accedi per entrare nel campionato: ti servirà per consegnare i mazzi, scegliere cosa pilotare e segnare i risultati.</p>
+        <p class="mb-0">Accedi per entrare nel campionato: ti servirà per consegnare i mazzi e segnare i risultati.</p>
         <${Button} variant="primary" icon="login" href=${href('accedi', { next: location.hash })}>Accedi per partecipare</${Button}>
       </div>
     </${Card}>`;
@@ -481,19 +501,12 @@ export function JoinView({ lid, code }) {
           <${Field} label="Il tuo nome nel campionato" id=${dnId}>
             <input id=${dnId} class="input" maxlength="40" value=${displayName} onInput=${(e) => setDisplayName(e.currentTarget.value)} />
           </${Field}>
-          <${Field}
-            label="Come partecipi"
-            hint=${canBeConstructor
-              ? effectiveRole === 'both'
-                ? `Consegnerai ${decks} e correrai per entrambi i titoli.`
-                : 'Giochi solo per il campionato piloti, scegliendo i mazzi degli altri.'
-              : 'La stagione è già iniziata: entri come solo pilota, parti da zero punti e scegli per primo nel prossimo draft.'}
-          >
+          <${Field} label="Come partecipi" hint=${roleHint}>
             <${Segmented}
               label="Ruolo"
               value=${effectiveRole}
-              onChange=${(v) => canBeConstructor && setRole(v)}
-              options=${canBeConstructor
+              onChange=${(v) => chooseRole && setRole(v)}
+              options=${chooseRole
                 ? [
                     { value: 'both', label: 'Pilota e costruttore' },
                     { value: 'pilot', label: 'Solo pilota' },

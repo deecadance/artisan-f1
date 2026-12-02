@@ -1,18 +1,21 @@
-// Demo league for demo mode: four demo players (Anna, Bruno, Carla, Dario) who all joined, eight legal decks
-// built deterministically from the card pool, GP 1 lists submitted and revealed. Stage 'midseason' also plays
-// GP 1 to completion (dice draft, picks, results reported and confirmed by both players), so GP 2 is open.
+// Demo league for demo mode: six demo players who all joined, the constructors Anna, Bruno, Carla and Dario (two
+// legal decks each, built deterministically from the card pool) and the pilots Elena and Fabio; GP 1 lists
+// submitted and revealed. Stage 'midseason' also plays GP 1 to completion (draft, Swiss rounds with results
+// reported and confirmed by both players, one forfeit), so GP 2 is open.
 // Everything goes through the domain API, acting as each player with the DemoAuth helpers.
 
 import { cardCategory, loadPool } from '../logic/cards.js';
 import { serializeDecklist } from '../logic/decklist.js';
 import { validateDeck } from '../logic/validate.js';
 import { DEFAULT_SETTINGS, normalizeSettings } from '../logic/settings.js';
-import { rollDiceOrder } from '../logic/draft.js';
 
-/** Names of the demo players, in seating order (each one builds two decks). */
-export const DEMO_PLAYERS = Object.freeze(['Anna', 'Bruno', 'Carla', 'Dario']);
+/** Names of the demo players: the four constructors, then the two pilot-only players. */
+export const DEMO_PLAYERS = Object.freeze(['Anna', 'Bruno', 'Carla', 'Dario', 'Elena', 'Fabio']);
 
-/** Colour pair of each demo deck (two decks per player, in DEMO_PLAYERS order). */
+/** The demo players who are constructors (each one builds two decks). */
+export const DEMO_CONSTRUCTORS = Object.freeze(['Anna', 'Bruno', 'Carla', 'Dario']);
+
+/** Colour pair of each demo deck (two decks per constructor, in DEMO_CONSTRUCTORS order). */
 export const DEMO_COLOR_PAIRS = Object.freeze(['WU', 'UB', 'BR', 'RG', 'GW', 'WB', 'UR', 'BG']);
 
 /** Names of the demo decks, parallel to DEMO_COLOR_PAIRS. */
@@ -30,9 +33,10 @@ export const DEMO_DECK_NAMES = Object.freeze([
 const BASIC_BY_COLOR = Object.freeze({ W: 'Plains', U: 'Island', B: 'Swamp', R: 'Mountain', G: 'Forest' });
 const BASIC_LANDS = 17;
 const SIDEBOARD_SIZES = Object.freeze([15, 8, 12, 0, 15, 10, 6, 14]);
-// Who wins the demo GP 1 matches: index into DEMO_PLAYERS, strongest first (Carla, Anna, Dario, Bruno).
-const DEMO_STRENGTH = Object.freeze([2, 0, 3, 1]);
-const DICE_SEED = 20251129;
+/** Who wins the demo GP 1 matches, strongest first. */
+export const DEMO_STRENGTH = Object.freeze(['Carla', 'Elena', 'Anna', 'Fabio', 'Dario', 'Bruno']);
+/** The demo pilot absent in the last round of GP 1 (stage 'midseason'): that match is a forfeit. */
+export const DEMO_ABSENT = 'Fabio';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
@@ -47,22 +51,6 @@ function hashString(text) {
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return h >>> 0;
-}
-
-/**
- * Deterministic float generator in [0, 1) (mulberry32), for reproducible demo dice.
- * @param {number} seed
- * @returns {() => number}
- */
-function seededRng(seed) {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
 }
 
 const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -170,7 +158,7 @@ function localDateTime(ms, hour) {
 }
 
 /**
- * The demo users Anna..Dario: the signed-in user when they have one of those names, else an existing demo
+ * The demo users of DEMO_PLAYERS: the signed-in user when they have one of those names, else an existing demo
  * user with that name, else a new one.
  * @param {object} auth DemoAuth
  * @param {{ uid: string, displayName: string } | null} original
@@ -188,49 +176,54 @@ function ensurePlayers(auth, original) {
 }
 
 /**
- * Plays GP 1: dice draft, every pilot picks a deck (preferably not their own), race, results reported by
- * both players (deterministic: the stronger demo player wins, alternately 2-0 and 2-1), GP completed.
+ * Plays GP 1: the draft in the rulebook order (dice; the organizer picks for everybody the first deck still free of
+ * `deckIds`), then the Swiss rounds of the default settings, every result reported by both players
+ * (deterministic: the stronger demo player of DEMO_STRENGTH wins, alternately 2-0 and 2-1), except the last-round
+ * match of DEMO_ABSENT, a forfeit recorded by the organizer; GP completed.
  */
-async function playFirstGp({ api, auth, lid, players, organizer }) {
+async function playFirstGp({ api, auth, lid, players, organizer, deckIds }) {
   auth.demoSwitch(organizer.uid);
-  const pids = players.map((p) => p.uid);
-  const { order, dice } = rollDiceOrder(pids, seededRng(DICE_SEED));
-  await api.startDraft(lid, 1, { order, dice, method: 'dice' });
-
-  const deckIds = players.flatMap((p) => [`${p.uid}_1`, `${p.uid}_2`]);
-  const taken = new Set();
-  for (const [turn, pid] of order.entries()) {
-    const start = (turn * 3 + 1) % deckIds.length;
-    const rotated = [...deckIds.slice(start), ...deckIds.slice(0, start)];
-    const choice =
-      rotated.find((id) => !taken.has(id) && !id.startsWith(`${pid}_`)) || rotated.find((id) => !taken.has(id));
-    auth.demoSwitch(pid);
-    await api.makePick(lid, 1, choice);
-    taken.add(choice);
+  const { order } = await api.startDraft(lid, 1);
+  const picked = new Set();
+  for (const pid of order) {
+    const deckId = deckIds.find((id) => !picked.has(id));
+    await api.makePick(lid, 1, deckId, { pid });
+    picked.add(deckId);
   }
-
-  auth.demoSwitch(organizer.uid);
-  const matches = await api.startRace(lid, 1);
-  const rank = new Map(DEMO_STRENGTH.map((index, position) => [players[index].uid, position]));
-  for (const [i, match] of matches.entries()) {
-    const close = i % 2 === 1;
-    const score = rank.get(match.p1) < rank.get(match.p2) ? { g1: 2, g2: close ? 1 : 0 } : { g1: close ? 1 : 0, g2: 2 };
-    for (const pid of [match.p1, match.p2]) {
-      auth.demoSwitch(pid);
-      await api.reportResult(lid, match.id, score);
+  const uidOf = (name) => players.find((p) => p.displayName === name).uid;
+  const rank = new Map(DEMO_STRENGTH.map((name, position) => [uidOf(name), position]));
+  const absent = uidOf(DEMO_ABSENT);
+  const rounds = DEFAULT_SETTINGS.roundsPerGp;
+  let played = 0;
+  for (let r = 1; r <= rounds; r += 1) {
+    auth.demoSwitch(organizer.uid);
+    const { matches } = r === 1 ? await api.startRace(lid, 1) : await api.pairNextRound(lid, 1);
+    const forfeited = r === rounds ? matches.find((m) => m.p1 === absent || m.p2 === absent) || null : null;
+    for (const match of matches) {
+      if (match === forfeited) continue;
+      const close = played % 2 === 1;
+      played += 1;
+      const score = rank.get(match.p1) < rank.get(match.p2) ? { g1: 2, g2: close ? 1 : 0 } : { g1: close ? 1 : 0, g2: 2 };
+      for (const pid of [match.p1, match.p2]) {
+        auth.demoSwitch(pid);
+        await api.reportResult(lid, match.id, score);
+      }
     }
+    auth.demoSwitch(organizer.uid);
+    if (forfeited) await api.setForfeit(lid, forfeited.id, [absent]);
   }
-  auth.demoSwitch(organizer.uid);
   await api.completeGp(lid, 1);
 }
 
 /**
  * Creates a ready-made demo league through the API and returns its id.
- * - Demo users Anna, Bruno, Carla and Dario are reused or created; all four join as constructors.
- * - The organizer is the signed-in user (who also plays when they are one of the four), or Anna.
- * - Every player saves two legal decks (buildDemoDecklists) and their GP 1 lists; the lists are revealed
- *   (revealAt one minute in the past by the API clock) and GP 1 stays in development.
- * - stage 'midseason' also plays GP 1 to completion, so GP 2 is open.
+ * - Demo users Anna, Bruno, Carla, Dario, Elena and Fabio are reused or created; the first four join as
+ *   constructors, Elena and Fabio as pilots only: six pilots.
+ * - The organizer is the signed-in user (who also plays when they are one of the six), or Anna.
+ * - Every constructor saves two legal decks (buildDemoDecklists) and their GP 1 lists; the lists are revealed
+ *   (revealAt one minute in the past by the API clock); GP 1 stays in development.
+ * - stage 'midseason' also plays GP 1 to completion (a mix of 2-0 and 2-1 results and one forfeit), so GP 2 is
+ *   open.
  * At the end the originally signed-in user (or Anna if nobody was) is signed in again.
  * Also accepts the positional form seedDemoLeague(api, auth, { pool, stage }).
  * @param {{ api: object, auth: object, pool?: object, stage?: 'start'|'midseason' }} args
@@ -262,26 +255,30 @@ export async function seedDemoLeague(args, legacyAuth, legacyOptions) {
     players = ensurePlayers(auth, original); // creating a demo user also signs it in
     const organizer = original || players[0];
     const organizerPlays = players.some((p) => p.uid === organizer.uid);
+    const builds = (player) => DEMO_CONSTRUCTORS.includes(player.displayName);
     auth.demoSwitch(organizer.uid);
     const lid = await api.createLeague({
       name: stage === 'midseason' ? 'Campionato di esempio (dopo il GP 1)' : 'Campionato di esempio',
       settings: DEFAULT_SETTINGS,
       organizerPlays,
-      isConstructor: true,
+      isConstructor: organizerPlays && builds(organizer),
       displayName: organizerPlays ? organizer.displayName : undefined,
     });
     const code = await api.getInviteCode(lid);
     for (const player of players) {
       if (player.uid === organizer.uid) continue;
       auth.demoSwitch(player.uid);
-      await api.joinLeague(lid, code, { displayName: player.displayName, isConstructor: true });
+      await api.joinLeague(lid, code, { displayName: player.displayName, isConstructor: builds(player) });
     }
-    for (const [i, player] of players.entries()) {
+    const deckIds = [];
+    for (const player of players.filter(builds)) {
+      const i = DEMO_CONSTRUCTORS.indexOf(player.displayName);
       auth.demoSwitch(player.uid);
       for (const slot of [1, 2]) {
         const deck = decks[i * 2 + slot - 1];
         const deckId = await api.saveDeckMeta(lid, { ownerId: player.uid, slot, name: deck.name });
         await api.saveDecklist(lid, { deckId, text: deck.text });
+        deckIds.push(deckId);
       }
     }
     auth.demoSwitch(organizer.uid);
@@ -291,7 +288,7 @@ export async function seedDemoLeague(args, legacyAuth, legacyOptions) {
       revealAt: t - 60 * 1000,
     });
     if (stage === 'midseason') {
-      await playFirstGp({ api, auth, lid, players, organizer });
+      await playFirstGp({ api, auth, lid, players, organizer, deckIds });
       await api.setGpSchedule(lid, 2, { date: localDateTime(t + 7 * DAY_MS, 21) });
     }
     return lid;

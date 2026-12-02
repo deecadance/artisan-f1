@@ -3,8 +3,11 @@ import { html } from './preact.js';
 import { Avatar, Badge, ColorPips } from './components.js';
 import { href, useLeague } from './hooks.js';
 
-/** Player name with team colour; "(tu)" for the signed-in user. */
-export function PlayerChip({ pid, avatar = false, showMe = true, size = 26 }) {
+/**
+ * Player name with team colour; "(tu)" for the signed-in user; a «solo pilota» badge unless `showRole` is false
+ * (narrow places such as the sides of a match).
+ */
+export function PlayerChip({ pid, avatar = false, showMe = true, showRole = true, size = 26 }) {
   const ctx = useLeague();
   const name = ctx ? ctx.nameOf(pid) : pid;
   const color = ctx?.colorById?.[pid];
@@ -14,7 +17,7 @@ export function PlayerChip({ pid, avatar = false, showMe = true, size = 26 }) {
     ${avatar ? html`<${Avatar} name=${name} color=${color} size=${size} />` : html`<span class="team-bar"></span>`}
     <span class="chip-name">${name}</span>
     ${showMe && isMe && html`<span class="chip-me">tu</span>`}
-    ${p && !p.isConstructor && html`<${Badge} tone="outline" title="Partecipa solo al campionato piloti">solo pilota</${Badge}>`}
+    ${showRole && p && !p.isConstructor && html`<${Badge} tone="outline" title="Partecipa solo al campionato piloti">solo pilota</${Badge}>`}
   </span>`;
 }
 
@@ -61,8 +64,11 @@ const MATCH_STATUS = {
   disputed: { label: 'Contestato', tone: 'danger' },
 };
 
-/** Badge for a match status. */
-export function MatchStatusBadge({ status }) {
-  const s = MATCH_STATUS[status] || { label: status, tone: 'neutral' };
+// A forfeit ("sconfitta a tavolino") is a confirmed result set by an organizer.
+const FORFEIT_STATUS = { label: 'A tavolino', tone: 'danger' };
+
+/** Badge for a match status; `forfeit` = the match was decided by an absence. */
+export function MatchStatusBadge({ status, forfeit = false }) {
+  const s = forfeit ? FORFEIT_STATUS : MATCH_STATUS[status] || { label: status, tone: 'neutral' };
   return html`<${Badge} tone=${s.tone}>${s.label}</${Badge}>`;
 }

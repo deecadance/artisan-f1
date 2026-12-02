@@ -1220,7 +1220,8 @@ hr {
 
 .stepper {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 6px;
   margin: 0;
   padding: 0;
@@ -1720,6 +1721,24 @@ a.deck-card:hover {
   text-align: right;
 }
 
+/* Deck names wrap inside the narrow sides of a match instead of being cut to a few letters. */
+.match-side .deck-chip {
+  align-items: flex-start;
+}
+
+.match-side .deck-chip-name {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+/* On a phone the colour pips would leave a match side too little room for the deck name. */
+@media (max-width: 560px) {
+  .match-side .pips {
+    display: none;
+  }
+}
+
 .match-score {
   font: 900 1.45rem/1 var(--font-display);
   font-style: italic;
@@ -1751,7 +1770,9 @@ a.deck-card:hover {
 }
 
 .score-picker button {
+  min-width: 0;
   min-height: 44px;
+  padding: 6px 4px;
   border-radius: 10px;
   border: 1px solid var(--border-strong);
   background: var(--surface);
@@ -1764,6 +1785,35 @@ a.deck-card:hover {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-ink);
+}
+
+.score-picker.score-picker-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* Four-column grid (the «Punti per match» inputs). */
+.grid-4 {
+  display: grid;
+  gap: 10px 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (min-width: 720px) {
+  .grid-4 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* Numbered square (the steps of the landing page). */
+.num-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--carbon);
+  color: var(--carbon-ink);
+  font: 900 0.95rem/1 var(--font-display);
 }
 
 /* ---------- Draft ---------- */

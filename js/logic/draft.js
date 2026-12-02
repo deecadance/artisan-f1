@@ -1,21 +1,22 @@
-// Deck draft of a GP: pick order (dice or standings), eligible pilots and pick validation.
+// Deck draft of a GP: pick order (dice or standings), eligible pilots, the decks each pilot may pick and pick
+// validation.
 // Pure module: no DOM, no network, no clock; randomness only through the injectable `rng`
 // (`defaultRng` is the crypto-backed default). Inputs are never mutated.
 //
-// Rules (REGOLAMENTO.md "Draft dei mazzi" + "Partecipanti aggiuntivi"):
+// Rules (REGOLAMENTO.md "Draft dei mazzi", "Partecipanti" and "Interpretazioni adottate dall'app"):
 // - GP 1: d20 per pilot, highest picks first, ties re-roll among the tied;
-// - GP ≥ 2: fewest drivers' points picks first; tie → worse placement in the last completed GP first
-//   (no placement = worst); still tied → dice;
-// - a pilot cannot pick the deck they played in the immediately previous GP; picked decks leave the draft;
-//   a deck needs a list for the GP and must not be withdrawn; own decks are allowed (also for pilot-only
-//   participants, who may take any deck except their previous one).
+// - GP ≥ 2: reverse drivers' standings, the last picks first; pilots sharing a position roll the dice;
+// - one pilot per deck in a GP: a picked deck leaves the draft. Only the decks of `gp.draftDecks` (not withdrawn,
+//   with a list for the GP when the draft started) can be picked;
+// - a pilot cannot pick a deck they drove in an earlier GP (`gp.driven[pid]`, fixed when the draft starts), unless
+//   every deck still free is one of those: then they pick among the free decks. Own decks are allowed.
 
 const MAX_REROLLS = 50;
 
 const REASON_PICKED = 'Questo mazzo è già stato scelto.';
 const REASON_WITHDRAWN = 'Questo mazzo è stato ritirato.';
 const REASON_NO_LIST = 'Questo mazzo non ha una lista per questo GP.';
-const REASON_PREVIOUS = 'Hai giocato questo mazzo nel GP precedente.';
+const REASON_DRIVEN = 'Hai già guidato questo mazzo in un GP precedente.';
 
 /**
  * Uniform float in [0, 1) from `crypto.getRandomValues`.
@@ -39,14 +40,14 @@ function rollD20(rng) {
 }
 
 /**
- * Unique non-empty string pids in their first-seen order.
- * @param {unknown} pids
+ * Unique non-empty strings in their first-seen order.
+ * @param {unknown} list
  * @returns {string[]}
  */
-function uniquePids(pids) {
+function uniqueIds(list) {
   const out = [];
-  for (const pid of Array.isArray(pids) ? pids : []) {
-    if (typeof pid === 'string' && pid !== '' && !out.includes(pid)) out.push(pid);
+  for (const id of Array.isArray(list) ? list : []) {
+    if (typeof id === 'string' && id !== '' && !out.includes(id)) out.push(id);
   }
   return out;
 }
@@ -87,40 +88,29 @@ function orderByDice(pids, rng, dice, depth = 0) {
  * @returns {{ order: string[], dice: Object<string, number[]> }} `dice[pid]` = every roll of that pilot
  */
 export function rollDiceOrder(pids, rng = defaultRng) {
-  const list = uniquePids(pids);
+  const list = uniqueIds(pids);
   const dice = {};
   const order = list.length ? orderByDice(list, rng, dice) : [];
   return { order, dice };
 }
 
 /**
- * Pick order from the season standings (GP ≥ 2): fewest drivers' points first; equal points → worse
- * placement in the last completed GP first (no placement — new pilot, absent or penalized — counts as
- * worst); still equal → dice among the tied pilots only.
- * @param {{ pids: string[], season: Object | null, rng?: () => number }} args `season` from computeSeason
+ * Pick order from the season standings (GP ≥ 2): the worst position picks first (a pilot without a position, who
+ * never raced, counts as the last of all); pilots sharing a position roll the dice among themselves only.
+ * @param {{ pids: string[], season: Object | null, rng?: () => number }} args `season` from computeSeasonStandings
+ *   (scoring.js): its `drivers` rows `{ pid, position }`
  * @returns {{ order: string[], dice: Object<string, number[]> | null }} `dice` is null when no roll was needed
  */
 export function standingsDraftOrder({ pids, season, rng = defaultRng } = {}) {
-  const list = uniquePids(pids);
-  const rows = new Map(
-    (season && Array.isArray(season.drivers) ? season.drivers : []).filter(Boolean).map((d) => [d.pid, d])
-  );
-  const keyOf = (pid) => {
-    const row = rows.get(pid);
-    const points = row ? Number(row.points) : 0;
-    const last = row && Number.isInteger(row.lastGpPosition) ? row.lastGpPosition : null;
-    return { points: Number.isFinite(points) ? points : 0, last };
-  };
-  const keys = new Map(list.map((pid) => [pid, keyOf(pid)]));
-  // Worse (higher) placement first; no placement is the worst of all.
-  const compareLast = (a, b) => {
-    if (a === b) return 0;
-    if (a === null) return -1;
-    if (b === null) return 1;
-    return b - a;
-  };
-  const compare = (x, y) =>
-    keys.get(x).points - keys.get(y).points || compareLast(keys.get(x).last, keys.get(y).last);
+  const list = uniqueIds(pids);
+  const positions = new Map();
+  for (const row of season && Array.isArray(season.drivers) ? season.drivers : []) {
+    if (row && typeof row.pid === 'string' && Number.isInteger(row.position) && row.position >= 1) {
+      positions.set(row.pid, row.position);
+    }
+  }
+  const keyOf = (pid) => (positions.has(pid) ? positions.get(pid) : Infinity);
+  const compare = (x, y) => (keyOf(x) === keyOf(y) ? 0 : keyOf(x) > keyOf(y) ? -1 : 1);
   const sorted = list
     .map((pid, index) => ({ pid, index }))
     .sort((x, y) => compare(x.pid, y.pid) || x.index - y.index)
@@ -163,6 +153,29 @@ export function eligiblePilots({ participants, gpNumber } = {}) {
 }
 
 /**
+ * The decks each pilot drove in the GPs before `gpNumber` that raced (racing or completed: their `deckByPilot`),
+ * sorted: `{ [pid]: deckId[] }` with an entry (maybe empty) for every pid. Stored as `gp.driven` when the draft
+ * starts.
+ * @param {{ gps: Object[], pids: string[], gpNumber: number }} args
+ * @returns {Object<string, string[]>}
+ */
+export function drivenByPilot({ gps, pids, gpNumber } = {}) {
+  const n = Number(gpNumber);
+  const out = {};
+  for (const pid of uniqueIds(pids)) out[pid] = [];
+  for (const gp of Array.isArray(gps) ? gps : []) {
+    if (!gp || !(Number(gp.number) < n) || (gp.status !== 'racing' && gp.status !== 'completed')) continue;
+    const byPilot = gp.deckByPilot && typeof gp.deckByPilot === 'object' ? gp.deckByPilot : {};
+    for (const pid of Object.keys(out)) {
+      const deckId = byPilot[pid];
+      if (typeof deckId === 'string' && deckId !== '' && !out[pid].includes(deckId)) out[pid].push(deckId);
+    }
+  }
+  for (const pid of Object.keys(out)) out[pid].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return out;
+}
+
+/**
  * The pilot whose turn it is to pick, or null when the draft is not running or everybody has picked.
  * @param {Object | null | undefined} gp
  * @returns {string | null}
@@ -186,70 +199,59 @@ export function isDraftComplete(gp) {
 }
 
 /**
- * The deck `pid` played in `prevGp` (its frozen `deckByPilot`, else its picks), or null.
- * @param {Object | null | undefined} prevGp the immediately previous GP
- * @param {string} pid
- * @returns {string | null}
+ * The decks `pid` may pick now in the draft of `gp` (the same check as the security rules): the decks of
+ * `gp.draftDecks` not picked yet, without those `pid` drove in earlier GPs (`gp.driven[pid]`); when every free deck
+ * is one of those, all the free decks.
+ * @param {Object | null | undefined} gp
+ * @param {string | null} pid
+ * @returns {{ decks: string[], repeat: boolean }} `repeat`: every free deck was already driven by `pid`
  */
-export function previousDeckOf(prevGp, pid) {
-  if (!prevGp || pid == null) return null;
-  const frozen = prevGp.deckByPilot && prevGp.deckByPilot[pid];
-  if (typeof frozen === 'string' && frozen !== '') return frozen;
-  const pick = (Array.isArray(prevGp.picks) ? prevGp.picks : []).find((p) => p && p.pid === pid);
-  return pick && typeof pick.deckId === 'string' ? pick.deckId : null;
+export function allowedDecks(gp, pid) {
+  const picked = new Set(uniqueIds(gp && gp.pickedDeckIds));
+  const free = uniqueIds(gp && gp.draftDecks).filter((id) => !picked.has(id));
+  const drivenMap = gp && gp.driven && typeof gp.driven === 'object' ? gp.driven : {};
+  const driven = new Set(pid == null ? [] : uniqueIds(drivenMap[pid]));
+  const fresh = free.filter((id) => !driven.has(id));
+  return fresh.length || free.length === 0 ? { decks: fresh, repeat: false } : { decks: free, repeat: true };
 }
 
 /**
- * Why `deck` cannot be picked (Italian), or null when it can.
- * @param {Object} deck
- * @param {Set<string>} picked
- * @param {string | null} previousDeckId
- * @param {((deckId: string) => boolean) | undefined} hasList
- * @returns {string | null}
- */
-function unavailableReason(deck, picked, previousDeckId, hasList) {
-  if (picked.has(deck.id)) return REASON_PICKED;
-  if (deck.active === false) return REASON_WITHDRAWN;
-  if (typeof hasList === 'function' && !hasList(deck.id)) return REASON_NO_LIST;
-  if (previousDeckId !== null && deck.id === previousDeckId) return REASON_PREVIOUS;
-  return null;
-}
-
-/**
- * Every deck with its availability for `pid` in the draft of `gp`. Reasons (Italian): already picked,
- * withdrawn, no list for this GP, played by `pid` in the previous GP. Without `pid` the previous-GP rule
- * is not applied; without `hasList` every deck is assumed to have a list.
- * @param {{ decks: Object[], gp: Object, prevGp?: Object | null, pid?: string,
- *   hasList?: (deckId: string) => boolean }} args
+ * Every deck with its availability for `pid` in the draft of `gp`. Reasons (Italian): already picked, withdrawn
+ * or without a list when the draft started (not in `gp.draftDecks`), driven by `pid` in an earlier GP (only while
+ * `pid` has decks they never drove). Without `pid` the earlier-GP rule is not applied.
+ * @param {{ decks: Object[], gp: Object, pid?: string | null }} args
  * @returns {{ deck: Object, available: boolean, reason: string | null }[]} in `decks` order
  */
-export function draftableDecks({ decks, gp, prevGp = null, pid = null, hasList } = {}) {
-  const picked = new Set(gp && Array.isArray(gp.pickedDeckIds) ? gp.pickedDeckIds : []);
-  const previousDeckId = pid == null ? null : previousDeckOf(prevGp, pid);
+export function draftableDecks({ decks, gp, pid = null } = {}) {
+  const picked = new Set(uniqueIds(gp && gp.pickedDeckIds));
+  const pool = new Set(uniqueIds(gp && gp.draftDecks));
+  const allowed = new Set(allowedDecks(gp, pid).decks);
   return (Array.isArray(decks) ? decks : [])
     .filter((deck) => deck && typeof deck.id === 'string')
     .map((deck) => {
-      const reason = unavailableReason(deck, picked, previousDeckId, hasList);
+      let reason = null;
+      if (picked.has(deck.id)) reason = REASON_PICKED;
+      else if (!pool.has(deck.id)) reason = deck.active === false ? REASON_WITHDRAWN : REASON_NO_LIST;
+      else if (!allowed.has(deck.id)) reason = REASON_DRIVEN;
       return { deck, available: reason === null, reason };
     });
 }
 
 /**
- * Checks that `pid` may pick `deckId` now: draft running, `pid` on turn, the deck exists, is not picked,
- * not withdrawn, has a list for this GP and was not played by `pid` in the previous GP.
- * @param {{ gp: Object, prevGp?: Object | null, pid: string, deckId: string, decks: Object[],
- *   hasList?: (deckId: string) => boolean }} args
+ * Checks that `pid` may pick `deckId` now: draft running, `pid` on turn, the deck in the draft, not picked yet and
+ * allowed by the earlier-GP rule (allowedDecks). `deck` (the deck document, optional) tells a withdrawn deck from one
+ * without a list.
+ * @param {{ gp: Object, pid: string, deckId: string, deck?: Object | null }} args
  * @returns {{ ok: boolean, reason: string | null }} `reason` is an Italian message when not ok
  */
-export function validatePick({ gp, prevGp = null, pid, deckId, decks, hasList } = {}) {
+export function validatePick({ gp, pid, deckId, deck = null } = {}) {
   if (!gp || gp.status !== 'draft') return { ok: false, reason: 'Il draft non è in corso.' };
   if (isDraftComplete(gp)) return { ok: false, reason: 'Tutti i piloti hanno già scelto il mazzo.' };
   if (pid == null || currentPicker(gp) !== pid) return { ok: false, reason: 'Non è il tuo turno.' };
-  const deck = (Array.isArray(decks) ? decks : []).find((d) => d && d.id === deckId);
-  if (!deck) return { ok: false, reason: 'Mazzo non trovato.' };
-  const picked = new Set(Array.isArray(gp.pickedDeckIds) ? gp.pickedDeckIds : []);
-  const reason = unavailableReason(deck, picked, previousDeckOf(prevGp, pid), hasList);
-  return reason ? { ok: false, reason } : { ok: true, reason: null };
+  const doc = deck && deck.id === deckId ? deck : { id: deckId };
+  const [check] = draftableDecks({ decks: [doc], gp, pid });
+  if (!check || typeof deckId !== 'string' || deckId === '') return { ok: false, reason: 'Mazzo non trovato.' };
+  return check.available ? { ok: true, reason: null } : { ok: false, reason: check.reason };
 }
 
 /**

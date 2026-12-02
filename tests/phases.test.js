@@ -1,12 +1,14 @@
 // Tests for js/logic/settings.js and js/logic/phases.js.
 import { test, assert } from './harness.js';
-import { DEFAULT_SETTINGS, normalizeSettings, pointsTableFor } from '../js/logic/settings.js';
+import { DEFAULT_SETTINGS, normalizeSettings } from '../js/logic/settings.js';
 import {
   GP_STATUS_LABELS,
+  gpStatusLabel,
   newGpDoc,
   isRevealed,
   effectiveVersion,
   canSubmitLists,
+  withdrawnListsReason,
 } from '../js/logic/phases.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -26,27 +28,31 @@ test('DEFAULT_SETTINGS: rulebook values', () => {
   assert.deepEqual(DEFAULT_SETTINGS, {
     gpCount: 4,
     decksPerConstructor: 2,
+    roundsPerGp: 3,
     minMain: 60,
     maxSide: 15,
     maxCopies: 4,
     maxChanges: 5,
     sets: ['dsk', 'dft', 'eoe'],
-    pointsByPilots: { '3': [10, 6, 3], '4': [10, 6, 3, 1], '5': [10, 6, 3, 1, 0] },
+    matchPoints: [3, 2, 1, 0],
   });
+  assert.deepEqual(Object.keys(DEFAULT_SETTINGS), [
+    'gpCount', 'decksPerConstructor', 'roundsPerGp', 'minMain', 'maxSide', 'maxCopies', 'maxChanges', 'sets', 'matchPoints',
+  ]);
 });
 
-test('DEFAULT_SETTINGS: deep-frozen (object, sets, points tables)', () => {
+test('DEFAULT_SETTINGS: deep-frozen (object, sets, match points)', () => {
   assert.ok(Object.isFrozen(DEFAULT_SETTINGS));
   assert.ok(Object.isFrozen(DEFAULT_SETTINGS.sets));
-  assert.ok(Object.isFrozen(DEFAULT_SETTINGS.pointsByPilots));
-  for (const table of Object.values(DEFAULT_SETTINGS.pointsByPilots)) assert.ok(Object.isFrozen(table));
+  assert.ok(Object.isFrozen(DEFAULT_SETTINGS.matchPoints));
   assert.throws(() => {
-    DEFAULT_SETTINGS.pointsByPilots['4'][0] = 99;
+    DEFAULT_SETTINGS.sets[0] = 'xyz';
   });
   assert.throws(() => {
     DEFAULT_SETTINGS.gpCount = 7;
   });
-  assert.equal(DEFAULT_SETTINGS.pointsByPilots['4'][0], 10);
+  assert.equal(DEFAULT_SETTINGS.sets[0], 'dsk');
+  assert.equal(DEFAULT_SETTINGS.gpCount, 4);
 });
 
 test('normalizeSettings: undefined, null and {} give the defaults as a fresh mutable object', () => {
@@ -55,11 +61,11 @@ test('normalizeSettings: undefined, null and {} give the defaults as a fresh mut
     assert.deepEqual(s, DEFAULT_SETTINGS);
     assert.ok(!Object.isFrozen(s));
     assert.notEqual(s.sets, DEFAULT_SETTINGS.sets);
-    assert.notEqual(s.pointsByPilots['4'], DEFAULT_SETTINGS.pointsByPilots['4']);
+    assert.notEqual(s.matchPoints, DEFAULT_SETTINGS.matchPoints);
   }
   const s = normalizeSettings();
-  s.pointsByPilots['4'][0] = 99;
-  assert.equal(DEFAULT_SETTINGS.pointsByPilots['4'][0], 10);
+  s.sets[0] = 'xyz';
+  assert.equal(DEFAULT_SETTINGS.sets[0], 'dsk');
 });
 
 test('normalizeSettings: numeric strings are coerced, invalid values fall back to defaults', () => {
@@ -96,69 +102,31 @@ test('normalizeSettings: sets from array or string, lowercased and de-duplicated
   assert.deepEqual(normalizeSettings({ sets: ['dsk', 'a) or (set:x', 42, null] }).sets, ['dsk']);
 });
 
-test('normalizeSettings: pointsByPilots keeps string keys, merges defaults, accepts strings', () => {
-  const s = normalizeSettings({ pointsByPilots: { 4: ['12', 8, '4', 2], '6': '10-6-3-1-0-0' } });
-  assert.deepEqual(Object.keys(s.pointsByPilots), ['3', '4', '5', '6']);
-  assert.deepEqual(s.pointsByPilots['4'], [12, 8, 4, 2]);
-  assert.deepEqual(s.pointsByPilots['6'], [10, 6, 3, 1, 0, 0]);
-  assert.deepEqual(s.pointsByPilots['3'], [10, 6, 3]);
-  assert.deepEqual(s.pointsByPilots['5'], [10, 6, 3, 1, 0]);
-  assert.deepEqual(normalizeSettings({ pointsByPilots: { '4': '10, 6, 3, 1' } }).pointsByPilots['4'], [10, 6, 3, 1]);
-});
-
-test('normalizeSettings: points tables are fitted to their number of pilots; invalid ones ignored', () => {
-  const s = normalizeSettings({
-    pointsByPilots: {
-      '5': [10, 6, 3],
-      '3': [10, 6, 3, 1, 0],
-      '4': [10, 'x', 3, 1],
-      '2': [-1, 0],
-      abc: [1, 2],
-      '0': [5],
-      '7': [],
-    },
-  });
-  assert.deepEqual(s.pointsByPilots['5'], [10, 6, 3, 0, 0]);
-  assert.deepEqual(s.pointsByPilots['3'], [10, 6, 3]);
-  assert.deepEqual(s.pointsByPilots['4'], [10, 6, 3, 1]);
-  assert.deepEqual(Object.keys(s.pointsByPilots), ['3', '4', '5']);
-  assert.deepEqual(normalizeSettings({ pointsByPilots: [1, 2, 3] }).pointsByPilots, DEFAULT_SETTINGS.pointsByPilots);
-});
-
 test('normalizeSettings: drops unknown fields, does not mutate its input, is idempotent', () => {
-  const input = deepFreeze({ gpCount: '5', extra: true, pointsByPilots: { '4': [9, 5, 2, 1] } });
+  const input = deepFreeze({ gpCount: '5', extra: true });
   const s = normalizeSettings(input);
   assert.equal(s.extra, undefined);
   assert.equal(s.gpCount, 5);
   assert.deepEqual(normalizeSettings(s), s);
 });
 
-test('pointsTableFor: rulebook tables for 2..8 pilots', () => {
-  assert.deepEqual(pointsTableFor(2), [10, 6]);
-  assert.deepEqual(pointsTableFor(3), [10, 6, 3]);
-  assert.deepEqual(pointsTableFor(4), [10, 6, 3, 1]);
-  assert.deepEqual(pointsTableFor(5), [10, 6, 3, 1, 0]);
-  assert.deepEqual(pointsTableFor(6), [10, 6, 3, 1, 0, 0]);
-  assert.deepEqual(pointsTableFor(7), [10, 6, 3, 1, 0, 0, 0]);
-  assert.deepEqual(pointsTableFor(8), [10, 6, 3, 1, 0, 0, 0, 0]);
-  for (let n = 2; n <= 8; n += 1) assert.equal(pointsTableFor(n, DEFAULT_SETTINGS).length, n);
-});
-
-test('pointsTableFor: league tables, 4-pilot fallback, degenerate sizes', () => {
-  const settings = { pointsByPilots: { '4': [12, 8, 4, 2], '6': [15, 10, 6, 3, 1, 0] } };
-  assert.deepEqual(pointsTableFor(4, settings), [12, 8, 4, 2]);
-  assert.deepEqual(pointsTableFor(6, settings), [15, 10, 6, 3, 1, 0]);
-  assert.deepEqual(pointsTableFor(7, settings), [12, 8, 4, 2, 0, 0, 0]);
-  assert.deepEqual(pointsTableFor(2, settings), [12, 8]);
-  assert.deepEqual(pointsTableFor(5, settings), [10, 6, 3, 1, 0]);
-  assert.deepEqual(pointsTableFor(1), [10]);
-  assert.deepEqual(pointsTableFor(0), []);
-  assert.deepEqual(pointsTableFor(-3), []);
-  assert.deepEqual(pointsTableFor(2.5), []);
-  assert.deepEqual(pointsTableFor('4'), [10, 6, 3, 1]);
-  const t = pointsTableFor(4);
-  t[0] = 0;
-  assert.deepEqual(pointsTableFor(4), [10, 6, 3, 1]);
+test('normalizeSettings: the GP points tables of the previous format are ignored silently', () => {
+  // Settings of a league created with the draft version (keys observed on the live championship).
+  const old = deepFreeze({
+    decksPerConstructor: 2,
+    gpCount: 4,
+    maxChanges: 5,
+    maxCopies: 4,
+    maxSide: 15,
+    minMain: 60,
+    pointsByPilots: { '3': [10, 6, 3], '4': [10, 6, 3, 1], '5': [10, 6, 3, 1, 0] },
+    sets: ['dsk', 'dft', 'eoe'],
+  });
+  const s = normalizeSettings(old);
+  assert.deepEqual(s, DEFAULT_SETTINGS, 'the default match points, no points tables');
+  assert.ok(!('pointsByPilots' in s));
+  assert.ok(!('pointsByPilots' in normalizeSettings({ pointsByPilots: '10-6-3-1' })));
+  assert.deepEqual(Object.keys(s), Object.keys(DEFAULT_SETTINGS));
 });
 
 // ---------------------------------------------------------------- phases.js
@@ -168,10 +136,22 @@ test('GP_STATUS_LABELS: Italian labels in phase order', () => {
     development: 'Sviluppo',
     draft: 'Draft',
     racing: 'Gara',
-    completed: 'Concluso',
+    completed: 'Punti',
   });
   assert.deepEqual(Object.keys(GP_STATUS_LABELS), ['development', 'draft', 'racing', 'completed']);
   assert.ok(Object.isFrozen(GP_STATUS_LABELS));
+});
+
+test('gpStatusLabel: «Consegna» for the development of GP 1, then Sviluppo, Draft, Gara, Punti', () => {
+  assert.equal(gpStatusLabel('development', 1), 'Consegna');
+  assert.equal(gpStatusLabel('development', '1'), 'Consegna');
+  assert.equal(gpStatusLabel('development', 2), 'Sviluppo');
+  assert.equal(gpStatusLabel('development'), 'Sviluppo');
+  assert.equal(gpStatusLabel('draft', 1), 'Draft');
+  assert.equal(gpStatusLabel('racing', 1), 'Gara');
+  assert.equal(gpStatusLabel('completed', 4), 'Punti');
+  assert.equal(gpStatusLabel('unknown', 1), '');
+  assert.equal(gpStatusLabel('toString', 1), '', 'only own keys');
 });
 
 test('newGpDoc: every Gp field initialised', () => {
@@ -183,21 +163,30 @@ test('newGpDoc: every Gp field initialised', () => {
     draftOrder: [],
     dice: null,
     orderMethod: null,
+    draftDecks: [],
+    driven: {},
     picks: [],
     pickedDeckIds: [],
     pilots: [],
     deckByPilot: {},
-    tiebreaks: [],
+    byes: {},
+    absent: [],
     penalties: [],
     final: null,
     startedAt: null,
     completedAt: null,
   });
+  assert.deepEqual(Object.keys(newGpDoc(1)), [
+    'number', 'status', 'date', 'revealAt', 'draftOrder', 'dice', 'orderMethod', 'draftDecks', 'driven', 'picks',
+    'pickedDeckIds', 'pilots', 'deckByPilot', 'byes', 'absent', 'penalties', 'final', 'startedAt', 'completedAt',
+  ]);
   assert.equal(newGpDoc('3').number, 3);
   const a = newGpDoc(2);
   const b = newGpDoc(2);
-  a.picks.push({ pid: 'anna' });
-  assert.deepEqual(b.picks, []);
+  a.pilots.push('anna');
+  a.penalties.push({ pid: 'anna' });
+  a.deckByPilot.anna = 'bruno_1';
+  assert.deepEqual(b, newGpDoc(2), 'fresh arrays and maps every time');
 });
 
 test('newGpDoc: rejects invalid numbers with an Italian error', () => {
@@ -269,7 +258,8 @@ test('canSubmitLists: only for league.currentGp', () => {
 });
 
 test('canSubmitLists: only while the GP is in development (admins too)', () => {
-  for (const status of ['draft', 'racing', 'completed']) {
+  // 'draft': a GP left in the draft phase by the previous format is closed too.
+  for (const status of ['racing', 'completed', 'draft']) {
     const gp = { ...newGpDoc(2), status };
     const res = canSubmitLists({ league: LEAGUE, gp, now: T0, isAdmin: true });
     assert.equal(res.ok, false, status);
@@ -294,4 +284,11 @@ test('canSubmitLists: does not mutate its inputs', () => {
   const league = deepFreeze({ ...LEAGUE });
   const gp = deepFreeze({ ...newGpDoc(2), revealAt: T0 + DAY });
   assert.equal(canSubmitLists({ league, gp, now: T0 }).ok, true);
+});
+
+test('withdrawnListsReason: the decks stay in the draft with the last list delivered', () => {
+  assert.equal(
+    withdrawnListsReason(),
+    'Hai lasciato il campionato: i tuoi mazzi restano nel draft con l’ultima lista consegnata. Può cambiarla solo un organizzatore.'
+  );
 });

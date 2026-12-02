@@ -6,11 +6,12 @@ import {
   isValidScore,
   hasResult,
   matchWinner,
+  forfeitOf,
   applyReport,
   adminSetResult,
+  applyForfeit,
   clearResult,
 } from '../js/logic/results.js';
-import { buildMatches } from '../js/logic/schedule.js';
 
 const T1 = 1767000000000;
 const T2 = T1 + 60000;
@@ -24,9 +25,27 @@ function deepFreeze(value) {
   return value;
 }
 
-/** Round 1 table A with 4 pilots: anna (p1) vs dario (p2). */
+/** GP 1, round 1, table A as created at the start of the race: anna (p1) vs dario (p2). */
 function freshMatch() {
-  return deepFreeze(buildMatches(1, ['anna', 'bruno', 'carla', 'dario'])[0]);
+  return deepFreeze({
+    id: 'g1-r1-A',
+    gp: 1,
+    round: 1,
+    table: 'A',
+    p1: 'anna',
+    p2: 'dario',
+    d1: 'bruno_1',
+    d2: 'carla_2',
+    g1: null,
+    g2: null,
+    status: 'pending',
+    reports: {},
+    adminResult: null,
+    forfeit: null,
+    confirmedAt: null,
+    updatedAt: null,
+    updatedBy: null,
+  });
 }
 
 test('SCORE_OPTIONS and STATUS_LABELS', () => {
@@ -231,4 +250,83 @@ test('clearResult: back to pending, reports and organizer result removed', () =>
   // After clearing, players report from scratch.
   const again = applyReport(cleared, 'dario', { g1: 1, g2: 2 }, { now: T3 });
   assert.equal(again.status, 'reported');
+});
+
+// ---------------------------------------------------------------------------------------------- forfeits
+
+test('forfeitOf: the absent players in p1/p2 order, ignoring names outside the match', () => {
+  const m = freshMatch();
+  assert.deepEqual(forfeitOf(m), []);
+  assert.deepEqual(forfeitOf({ ...m, forfeit: ['dario'] }), ['dario']);
+  assert.deepEqual(forfeitOf({ ...m, forfeit: ['dario', 'anna'] }), ['anna', 'dario']);
+  assert.deepEqual(forfeitOf({ ...m, forfeit: ['zeta', 'anna', 'anna'] }), ['anna']);
+  assert.deepEqual(forfeitOf({ ...m, forfeit: ['zeta'] }), []);
+  assert.deepEqual(forfeitOf({ ...m, forfeit: [] }), []);
+  assert.deepEqual(forfeitOf({ ...m, forfeit: 'anna' }), []);
+  assert.deepEqual(forfeitOf(null), []);
+});
+
+test('applyForfeit: one absent player loses 0-2, confirmed by the organizer', () => {
+  const m = applyForfeit(freshMatch(), ['anna'], { now: T1, by: 'org' });
+  assert.equal(m.status, 'confirmed');
+  assert.deepEqual([m.g1, m.g2], [0, 2]);
+  assert.deepEqual(m.forfeit, ['anna']);
+  assert.deepEqual(m.adminResult, { forfeit: ['anna'], at: T1, by: 'org' });
+  assert.equal(m.confirmedAt, T1);
+  assert.equal(m.updatedAt, T1);
+  assert.equal(m.updatedBy, 'org');
+  assert.equal(hasResult(m), true);
+  assert.equal(matchWinner(m), 'dario');
+  assert.equal(m.id, 'g1-r1-A');
+  assert.equal(m.d1, 'bruno_1');
+  // p2 absent (a single pid string is accepted): 2-0 for p1.
+  const n = applyForfeit(freshMatch(), 'dario', { now: T1, by: 'org' });
+  assert.deepEqual([n.g1, n.g2, n.forfeit, matchWinner(n)], [2, 0, ['dario'], 'anna']);
+});
+
+test('applyForfeit: both absent → 0-0, a loss for both, no winner; repeated pids count once', () => {
+  const m = applyForfeit(freshMatch(), ['dario', 'anna', 'dario'], { now: T2, by: 'org' });
+  assert.deepEqual([m.g1, m.g2], [0, 0]);
+  assert.deepEqual(m.forfeit, ['anna', 'dario']);
+  assert.deepEqual(m.adminResult, { forfeit: ['anna', 'dario'], at: T2, by: 'org' });
+  assert.equal(m.status, 'confirmed');
+  assert.equal(hasResult(m), true, 'a double forfeit is a result even with 0-0');
+  assert.equal(matchWinner(m), null);
+  const same = applyForfeit(freshMatch(), ['anna', 'anna'], { now: T2 });
+  assert.deepEqual(same.forfeit, ['anna']);
+  assert.equal(same.updatedBy, null);
+});
+
+test('applyForfeit: Italian errors; reports kept; input never mutated', () => {
+  for (const bad of [[], null, undefined, 42]) {
+    assert.throws(() => applyForfeit(freshMatch(), bad, { now: T1 }), /Indica quale pilota era assente/);
+  }
+  assert.throws(() => applyForfeit(freshMatch(), ['bruno'], { now: T1 }), /non gioca questa partita/);
+  assert.throws(() => applyForfeit(freshMatch(), ['anna', 'bruno'], { now: T1 }), /non gioca questa partita/);
+  assert.throws(() => applyForfeit(null, ['anna']), /Partita non valida/);
+  const reported = deepFreeze(applyReport(freshMatch(), 'dario', { g1: 0, g2: 2 }, { now: T1 }));
+  const m = applyForfeit(reported, ['anna'], { now: T2, by: 'org' });
+  assert.deepEqual(m.reports, { dario: { g1: 0, g2: 2, at: T1, by: 'dario' } });
+  assert.notEqual(m.reports, reported.reports);
+  assert.equal(reported.status, 'reported');
+  assert.equal(reported.forfeit, null);
+});
+
+test('forfeits: players cannot report on them; the organizer replaces or clears them', () => {
+  const forfeited = deepFreeze(applyForfeit(freshMatch(), ['anna'], { now: T1, by: 'org' }));
+  for (const pid of ['anna', 'dario']) {
+    assert.throws(() => applyReport(forfeited, pid, { g1: 2, g2: 0 }, { now: T2 }), /decisa a tavolino/);
+  }
+  const fixed = adminSetResult(forfeited, { g1: 2, g2: 1 }, { now: T2, by: 'org' });
+  assert.equal(fixed.forfeit, null);
+  assert.deepEqual([fixed.g1, fixed.g2, fixed.status], [2, 1, 'confirmed']);
+  assert.deepEqual(fixed.adminResult, { g1: 2, g2: 1, at: T2, by: 'org' });
+  assert.equal(matchWinner(fixed), 'anna');
+  const cleared = clearResult(forfeited, { now: T3, by: 'org' });
+  assert.equal(cleared.forfeit, null);
+  assert.equal(cleared.status, 'pending');
+  assert.equal(hasResult(cleared), false);
+  assert.equal(applyReport(cleared, 'anna', { g1: 2, g2: 0 }, { now: T3 }).status, 'reported');
+  // A forfeit naming nobody of the match does not block reports.
+  assert.equal(applyReport({ ...freshMatch(), forfeit: ['zeta'] }, 'anna', { g1: 2, g2: 0 }).status, 'reported');
 });

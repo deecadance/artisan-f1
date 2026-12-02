@@ -2,7 +2,7 @@ import { test, assert } from './harness.js';
 import bundled from '../data/cardpool.js';
 import { createPool } from '../js/logic/cards.js';
 import {
-  parseDecklist, resolveDecklist, serializeDecklist, canonicalText, countCards,
+  parseDecklist, resolveDecklist, serializeDecklist, canonicalText, countCards, isCardEntry, cardEntries,
 } from '../js/logic/decklist.js';
 import { sha256Hex, fingerprintDecklist, shortFingerprint } from '../js/logic/hash.js';
 
@@ -429,6 +429,20 @@ test('countCards: sums quantities, ignores invalid ones', () => {
   assert.equal(countCards(null), 0);
   assert.equal(countCards(undefined), 0);
   assert.equal(countCards([{ qty: '3' }, { qty: 0 }, { qty: -2 }, { qty: 'x' }, null]), 3);
+});
+
+test('isCardEntry / cardEntries: only objects with a non-blank name and a positive integer quantity', () => {
+  assert.equal(isCardEntry({ name: 'Annul', qty: 4 }), true);
+  assert.equal(isCardEntry({ name: 'Annul', qty: 1, extra: true }), true);
+  for (const bad of [null, undefined, 'Annul', 4, [], { name: 'Annul' }, { qty: 4 }, { name: '  ', qty: 4 },
+    { name: 7, qty: 4 }, { name: 'Annul', qty: 0 }, { name: 'Annul', qty: -1 }, { name: 'Annul', qty: 1.5 },
+    { name: 'Annul', qty: '4' }, { name: 'Annul', qty: 2 ** 53 }]) {
+    assert.equal(isCardEntry(bad), false, JSON.stringify(bad) ?? String(bad));
+  }
+  const good = [{ name: 'Annul', qty: 4 }, { name: 'Island', qty: 20 }];
+  assert.deepEqual(cardEntries([good[0], null, { name: '', qty: 2 }, good[1], { name: 'Opt', qty: '3' }]), good);
+  assert.deepEqual(cardEntries('4 Annul'), []);
+  assert.deepEqual(cardEntries(undefined), []);
 });
 
 // ---------------------------------------------------------------------------------------------

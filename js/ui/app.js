@@ -1,7 +1,7 @@
 // App frame: top bar, demo ribbon, routing, league shell with tabs, footer.
-import { html, useEffect, useErrorBoundary, useMemo, useRef, useState } from './preact.js';
+import { html, useEffect, useMemo, useRef, useState } from './preact.js';
 import { Icon } from './icons.js';
-import { Avatar, Badge, Button, Card, ErrorBox, Loading, OverlayHost, confirmDialog, promptDialog, toast } from './components.js';
+import { Avatar, Badge, Boundary, Button, Card, ErrorBox, Loading, OverlayHost, confirmDialog, promptDialog, toast } from './components.js';
 import { GpStatusBadge } from './chips.js';
 import {
   LeagueContext,
@@ -65,23 +65,10 @@ function Routes() {
   else if (path[0] === 'l' && path[1]) content = html`<${LeagueShell} key=${path[1]} lid=${path[1]} rest=${path.slice(2)} query=${query} />`;
   else content = html`<${NotFound} />`;
 
-  // League pages keep one shell (and its live data) across their tabs; each tab has its own error boundary.
+  // League pages keep one shell (and its live data) across their tabs; each tab has its own error boundary (the GP
+  // page has more inside: the race and the organizer's panel fail separately).
   const inLeague = path[0] === 'l' && path[1] && path[2] !== 'entra';
   return html`<${Boundary} key=${inLeague ? `l/${path[1]}` : pathKey}>${content}</${Boundary}>`;
-}
-
-function Boundary({ children }) {
-  const [error, reset] = useErrorBoundary((err) => console.error(err));
-  if (error) {
-    return html`<${ErrorBox}
-      title="Errore inatteso nella pagina"
-      error=${error}
-      retry=${() => {
-        reset();
-      }}
-    />`;
-  }
-  return children;
 }
 
 export function NotFound({ title = 'Pagina non trovata', children }) {
@@ -127,8 +114,10 @@ const TABS = [
 function LeagueShell({ lid, rest, query }) {
   const { user } = useUser();
   const { data, error, loading } = useLeagueData(lid);
-  const now = useNow(15000);
-  const ctx = useMemo(() => (data && data.league ? deriveLeague(data, user, now) : null), [data, user, now]);
+  // The 15-second tick keeps countdowns and phases moving; every new snapshot is derived with the current time, so a
+  // publication that just happened shows at once.
+  const tick = useNow(15000);
+  const ctx = useMemo(() => (data && data.league ? deriveLeague(data, user, Date.now()) : null), [data, user, tick]);
 
   if (loading) return html`<${Loading} label="Caricamento del campionato…" />`;
   if (error) return html`<${ErrorBox} title="Impossibile caricare il campionato" error=${error} retry=${() => location.reload()} />`;

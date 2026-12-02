@@ -1,5 +1,5 @@
 // Shared UI components. Every view builds on these so the app looks and behaves consistently.
-import { html, useState, useEffect, useRef } from './preact.js';
+import { html, useState, useEffect, useErrorBoundary, useRef } from './preact.js';
 import { Icon } from './icons.js';
 import { formatDuration, formatDateTime, initials, ordinal } from './format.js';
 import { shortFingerprint } from '../logic/hash.js';
@@ -112,6 +112,24 @@ export function ErrorBox({ error, title = 'Qualcosa è andato storto', retry }) 
   >
     <p>${message}</p>
   </${Alert}>`;
+}
+
+/**
+ * Error boundary: a render error in `children` shows an ErrorBox with «Riprova» (which renders them again) in
+ * their place, instead of taking down the whole page. Give it a `key` that changes with what it shows.
+ */
+export function Boundary({ children, title = 'Errore inatteso nella pagina' }) {
+  const [error, reset] = useErrorBoundary((err) => console.error(err));
+  if (error) {
+    return html`<${ErrorBox}
+      title=${title}
+      error=${error}
+      retry=${() => {
+        reset();
+      }}
+    />`;
+  }
+  return children;
 }
 
 /* ---------------------------------------------------------------- forms */

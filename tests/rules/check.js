@@ -5,6 +5,12 @@
 // - API refuses: refusals api.js must make before the rules are reached;
 // - budget: Firestore's limits per operation and per request (document accesses, expressions, call depth);
 // - coverage: every allow statement grants at least one request.
+// The scenario: league 1 is the demo league (six pilots, GP 1 drafted and played in Swiss rounds with a forfeit)
+// played to the end of the season (lists, a constructor who withdraws, the GP 2 draft with the pilots' own picks,
+// Swiss rounds, reports, forfeits, absences, penalties, reopening); league 2 goes through the registrations, decks
+// and settings before the season, a late deck after the GP 1 reveal, a draft with a deck without its list, an
+// interrupted race start and a late deck at GP 2. A tab still running the first version of the app (round robin, no
+// forfeits): its GP and match documents, its corrections of a forfeited match and its GP results are refused.
 // ?mutation=N weakens one guard of the rules in memory (MUTATIONS below): the suite must then fail, which shows
 // that some check depends on that guard. The rules text comes from tests/rules/rules-text.js, which the script
 // generates from firestore.rules.
@@ -15,14 +21,14 @@ import bundled from '../../data/cardpool.js';
 import { createPool } from '../../js/logic/cards.js';
 import { serializeDecklist } from '../../js/logic/decklist.js';
 import { fingerprintDecklist } from '../../js/logic/hash.js';
-import { previousDeckOf } from '../../js/logic/draft.js';
-import { normalizeSettings } from '../../js/logic/settings.js';
+import { allowedDecks } from '../../js/logic/draft.js';
+import { forfeitOf } from '../../js/logic/results.js';
+import { DEFAULT_SETTINGS, normalizeSettings } from '../../js/logic/settings.js';
 import { newGpDoc } from '../../js/logic/phases.js';
-import { buildMatches } from '../../js/logic/schedule.js';
 import { createApi } from '../../js/store/api.js';
 import { createDemoAuth, createLocalDocStore, createMemoryStorage } from '../../js/store/docstore-local.js';
 import { buildDemoDecklists, seedDemoLeague } from '../../js/store/demo-seed.js';
-import { SERVER_TIME, timestamp } from '../../js/store/sentinels.js';
+import { SERVER_TIME, arrayUnion, timestamp } from '../../js/store/sentinels.js';
 
 const POOL = createPool(bundled);
 const DECKS = buildDemoDecklists(POOL);
@@ -38,72 +44,39 @@ const DELETE_BATCH = 19;
 // Mutation testing: ?mutation=N applies the edits of MUTATIONS[N] ([label, [find, replace], ...]) to the rules;
 // each `find` must occur exactly once. Every mutation must make the suite fail.
 const MUTATIONS = [
-  ['self-join: invite code', ['&& joinRequestAfter(lid, uid).code == inviteNow(lid).code', '']],
-  [
-    'lists closed at the reveal',
-    ["return gp.status == 'development' && !isRevealed(gp);", "return gp.status == 'development';"],
-  ],
-  ['pick only in turn', ['&& before.draftOrder[turn] == request.auth.uid', '']],
-  ['report state machine', ['&& isReportOutcome(before, after, mine, after.reports.get(opponent, null))', '']],
-  ['lists hidden before the reveal', ['|| isRevealed(gpNow(lid, string(resource.data.gp)));', '|| true;']],
-  ['deck already picked', ['&& !(pick.deckId in before.pickedDeckIds)', '']],
-  ['deck of the previous GP', ["&& (n == '1' || !playedBy(gpNow(lid, string(int(n) - 1)), pick.deckId))", '']],
-  ['only own report key', ['&& after.reports.diff(before.reports).affectedKeys().hasOnly([me])', '']],
-  [
-    'receipt matches the list of the same request',
-    ["&& isWrittenNow(decklistAfter(lid, deckId + '_' + gp), entry.fingerprint)", ''],
-  ],
-  [
-    'receipt of the current GP only',
-    ['&& after.submissions.diff(before.submissions).affectedKeys().hasOnly([gp])', ''],
-  ],
+  // ---------------------------------------------------------------- leagues and settings
+  ['league updates by organizers', ['return isAdminIn(before)', 'return true']],
   [
     'adminUids changed by the owner only',
     ['(isUser(before.ownerUid) && after.adminUids is list && before.ownerUid in after.adminUids)', 'true'],
   ],
-  ['league updates by organizers', ['return isAdminIn(before)', 'return true']],
-  ['self update: name only', ["&& changesOnly(['displayName'])", '']],
-  ['reports only while racing', ["&& gpNow(lid, string(before.gp)).status == 'racing'", '']],
-  [
-    'invite read by organizers',
-    ["allow get: if docId == 'invite' && isAdminNow(lid);", "allow get: if docId == 'invite';"],
-  ],
-  ['decks only for constructors', ['&& participantNow(lid, d.ownerId).isConstructor == true;', ';']],
-  ['lists only by the deck owner', ['|| (isUser(deck.ownerId)', '|| (true']],
-  [
-    'participant rule: registrations open (also guarded by joinRequests)',
-    ['&& league.registrationOpen == true\n        && joinRequestAfter', '&& joinRequestAfter'],
-  ],
-  ['constructor self-join only before the reveal', ['&& (!d.isConstructor || !isRevealed(current))', '']],
-  ['picks prefix (also guarded by pickedDeckIds)', ['&& after.picks == before.picks.concat([pick])', '']],
-  ['deck slot bound', ['&& d.slot <= league.settings.decksPerConstructor', '']],
-  ['user document read', ['allow get: if isUser(uid);', 'allow get: if true;']],
-  ['join requests listing', ['allow list: if isAdminNow(lid);', 'allow list: if true;']],
-  ['deck name frozen at the GP 1 reveal', ["&& (after.name == before.name || !isRevealed(gpNow(lid, '1')))", '']],
   [
     'league created with the creator only',
     ['&& d.adminUids is list && d.adminUids.size() == 1 && d.adminUids[0] == request.auth.uid', ''],
   ],
-  ['list submittedBy', ['&& d.submittedBy == request.auth.uid', '']],
-  ['pick by', ['&& pick.by == request.auth.uid', '']],
-  ['pick pid', ['&& pick.pid == request.auth.uid', '']],
+  ['league deleted by the owner', ['allow delete: if isUser(resource.data.ownerUid);', 'allow delete: if signedIn();']],
+  ['settings: the match points a list', ['s.matchPoints is list && s.matchPoints.size() == 4', 's.matchPoints.size() == 4']],
+  ['settings: four match points', ['s.matchPoints is list && s.matchPoints.size() == 4', 's.matchPoints is list']],
+  ['settings: at least one round per GP', ['s.roundsPerGp is int && s.roundsPerGp >= 1', 's.roundsPerGp is int']],
+  ['user document read', ['allow get: if isUser(uid);', 'allow get: if true;']],
   [
-    'matches created by organizers',
-    [
-      'allow create: if isAdminAfter(lid) && isNewMatch(mid, request.resource.data);',
-      'allow create: if isNewMatch(mid, request.resource.data);',
-    ],
+    'invite read by organizers',
+    ["allow get: if docId == 'invite' && isAdminNow(lid);", "allow get: if docId == 'invite';"],
+  ],
+  ['join requests listing', ['allow list: if isAdminNow(lid);', 'allow list: if true;']],
+  // ---------------------------------------------------------------- participants and self-join
+  ['self-join: invite code', ['&& joinRequestAfter(lid, uid).code == inviteNow(lid).code', '']],
+  [
+    'participant rule: registrations open (also guarded by joinRequests)',
+    ['&& league.registrationOpen == true\n        && joinRequestAfter', '&& joinRequestAfter'],
   ],
   [
     'self-join joinedGp',
     ["&& d.joinedGp == (current.status == 'development' ? league.currentGp : league.currentGp + 1)", ''],
   ],
-  ['picked deck active and with a list', ['&& isDraftable(deckNow(lid, pick.deckId))', '']],
-  ['report by', ['&& mine.by == me', '']],
-  ['report updatedBy', ['&& after.updatedBy == me', '']],
-  ['league deleted by the owner', ['allow delete: if isUser(resource.data.ownerUid);', 'allow delete: if signedIn();']],
-  ['list ownerId of the deck', ['&& d.ownerId == deck.ownerId', '']],
-  ['owner lists for the current GP only', ['&& d.gp == league.currentGp', '']],
+  ['constructor self-join only before the reveal', ['&& (!d.isConstructor || !isRevealed(current))', '']],
+  ['self update: name only', ["&& changesOnly(['displayName'])", '']],
+  // ---------------------------------------------------------------- decks
   // Public deck documents hold nothing that reveals a hidden list (no Moxfield link).
   [
     'new deck: exactly the saveDeckMeta fields',
@@ -111,6 +84,17 @@ const MUTATIONS = [
       "hasExactly(d, ['ownerId', 'slot', 'name', 'active', 'submissions', 'createdAt'])",
       "d.keys().hasAll(['ownerId', 'slot', 'name', 'active', 'submissions', 'createdAt'])",
     ],
+  ],
+  ['deck slot bound', ['&& d.slot <= league.settings.decksPerConstructor', '']],
+  ['decks only for constructors', ['&& participantNow(lid, d.ownerId).isConstructor == true;', ';']],
+  // Late decks: after the GP 1 reveal a deck enters only by organizer decision.
+  [
+    'new deck by its owner only before the GP 1 reveal',
+    ["(isUser(d.ownerId) && !isRevealed(gpNow(lid, '1')))", 'isUser(d.ownerId)'],
+  ],
+  [
+    'new deck by its owner only (or an organizer)',
+    ["(isUser(d.ownerId) && !isRevealed(gpNow(lid, '1')))", "!isRevealed(gpNow(lid, '1'))"],
   ],
   [
     'owner deck update: the name only (no link on the public deck)',
@@ -124,18 +108,15 @@ const MUTATIONS = [
     'owner deck update: own decks only',
     ["return isUser(before.ownerId)\n        && changesOnly(['name'])", "return true\n        && changesOnly(['name'])"],
   ],
-  // Late decks: after the GP 1 reveal a deck enters only by organizer decision.
-  [
-    'new deck by its owner only before the GP 1 reveal',
-    [
-      "(isAdminIn(league) || (isUser(d.ownerId) && !isRevealed(gpNow(lid, '1'))))",
-      '(isAdminIn(league) || isUser(d.ownerId))',
-    ],
-  ],
-  [
-    'new deck by its owner only (or an organizer)',
-    ["(isUser(d.ownerId) && !isRevealed(gpNow(lid, '1')))", "(!isRevealed(gpNow(lid, '1')))"],
-  ],
+  ['owner deck update: still a constructor', ['&& participantNow(lid, before.ownerId).isConstructor == true', '']],
+  ['deck name frozen at the GP 1 reveal', ["&& (after.name == before.name || !isRevealed(gpNow(lid, '1')))", '']],
+  // ---------------------------------------------------------------- decklists and receipts
+  ['lists closed at the reveal', ["return gp.status == 'development' && !isRevealed(gp);", "return gp.status == 'development';"]],
+  ['lists hidden before the reveal', ['|| isRevealed(gpNow(lid, string(resource.data.gp)));', '|| true;']],
+  ['lists only by the deck owner', ['|| (isUser(deck.ownerId)', '|| (true']],
+  ['list ownerId of the deck', ['&& d.ownerId == deck.ownerId', '']],
+  ['owner lists for the current GP only', ['&& d.gp == league.currentGp', '']],
+  ['list submittedBy', ['&& d.submittedBy == request.auth.uid', '']],
   ['owner list from GP 2 on only for a deck with an earlier list', ['&& hasEarlierVersion(deck, string(d.gp))', '']],
   [
     // The receipt guard alone is redundant (the receipt needs the list written by the same request, which has
@@ -144,6 +125,19 @@ const MUTATIONS = [
     ['&& hasEarlierVersion(deck, string(d.gp))', ''],
     ['&& hasEarlierVersion(before, gp)', ''],
   ],
+  // A constructor who withdrew delivers no more lists (his decks race with the last one delivered).
+  ['owner lists only while not withdrawn', ["\n            && participantNow(lid, deck.ownerId).get('active', true) == true", '']],
+  [
+    // The receipt guard is redundant in the same way (the list of the same request has it): mutated with its twin.
+    'not withdrawn: the same guard on list and receipt together',
+    ["\n            && participantNow(lid, deck.ownerId).get('active', true) == true", ''],
+    ["\n        && participantNow(lid, before.ownerId).get('active', true) == true", ''],
+  ],
+  [
+    'receipt matches the list of the same request',
+    ["&& isWrittenNow(decklistAfter(lid, deckId + '_' + gp), entry.fingerprint)", ''],
+  ],
+  ['receipt of the current GP only', ['&& after.submissions.diff(before.submissions).affectedKeys().hasOnly([gp])', '']],
   // Decklists: the Moxfield link and the salt of the fingerprint are hidden with the list.
   ['list salt: 32 lower-case hex characters', ["&& d.salt is string && d.salt.matches('^[0-9a-f]{32}$')", '']],
   ['list link: a Moxfield deck link or empty', ['&& isMoxfieldUrl(d.moxfieldUrl)', '']],
@@ -166,7 +160,109 @@ const MUTATIONS = [
       "entry.keys().hasAll(['fingerprint', 'at', 'changes', 'mainCount', 'sideCount', 'by'])",
     ],
   ],
+  // ---------------------------------------------------------------- GPs
+  [
+    'new GP: exactly the newGpDoc fields',
+    [
+      "hasExactly(d, ['number', 'status', 'date', 'revealAt', 'draftOrder', 'dice', 'orderMethod',",
+      "d.keys().hasAll(['number', 'status', 'date', 'revealAt', 'draftOrder', 'dice', 'orderMethod',",
+    ],
+  ],
+  ['new GP: an id of 1 to 3 digits', ["return n.matches('^[1-9][0-9]{0,2}$')", 'return true']],
+  ['new GP: the number of its id', ['&& d.number == int(n)', '']],
+  ['new GP: in development', ["&& d.status == 'development'\n        && d.revealAt == null", '&& d.revealAt == null']],
+  ['new GP: lists not revealed', ["&& d.status == 'development'\n        && d.revealAt == null", "&& d.status == 'development'"]],
+  ['new GP: no draft order yet', ['&& d.draftOrder is list && d.draftOrder.size() == 0', '']],
+  ['new GP: no decks in the draft yet', ['&& d.draftDecks is list && d.draftDecks.size() == 0', '']],
+  ['new GP: no decks driven yet', ['&& d.driven is map && d.driven.size() == 0', '']],
+  ['new GP: no picks yet', ['&& d.picks is list && d.picks.size() == 0', '']],
+  ['new GP: no picked decks yet', ['&& d.pickedDeckIds is list && d.pickedDeckIds.size() == 0', '']],
+  ['new GP: no byes yet', ['&& d.byes is map && d.byes.size() == 0', '']],
+  ['new GP: nobody absent yet', ['&& d.absent is list && d.absent.size() == 0', '']],
+  ['new GP: no pilots yet', ['&& d.pilots is list && d.pilots.size() == 0', '']],
+  ['new GP: no decks assigned yet', ['&& d.deckByPilot is map && d.deckByPilot.size() == 0', '']],
+  ['new GP: no penalties yet', ['&& d.penalties is list && d.penalties.size() == 0', '']],
+  ['new GP: no results yet', ['&& d.final == null;', ';']],
+  ['GP update: the number never changes', ['return after.number == resource.data.number', 'return true']],
+  ['GP update: a known status', ["after.status in ['development', 'draft', 'racing', 'completed']", 'after.status is string']],
   ['GP revealAt: a Timestamp or null', ["&& (after.get('revealAt', null) == null || after.revealAt is timestamp)", '']],
+  [
+    "GP results in the new shape (not the previous app's { pointsTable, rows })",
+    ["\n        && (after.get('final', null) == null || after.final.get('pilots', null) is list)", ''],
+  ],
+  // ---------------------------------------------------------------- draft picks
+  ['GP updates by organizers (else only own picks)', ['(isAdminAfter(lid) && isAdminGpUpdate()) ||', '(signedIn() && isAdminGpUpdate()) ||']],
+  ['own pick: only while the GP is in draft', ["return before.status == 'draft'\n        && changesOnly(['picks', 'pickedDeckIds'])", "return true\n        && changesOnly(['picks', 'pickedDeckIds'])"]],
+  ['own pick: picks and pickedDeckIds only', ["&& changesOnly(['picks', 'pickedDeckIds'])\n        && turn", '&& turn']],
+  ['own pick: in their turn', ['&& before.draftOrder[turn] == request.auth.uid', '']],
+  ['own pick: exactly one pick appended', ['&& after.picks == before.picks.concat([pick])', '']],
+  ['own pick: pickedDeckIds follows the picks', ['&& after.pickedDeckIds == before.pickedDeckIds.concat([pick.deckId])', '']],
+  ['own pick: exactly the makePick fields', ["&& hasExactly(pick, ['pid', 'deckId', 'at', 'by'])", '']],
+  ['own pick: for themselves', ['&& pick.pid == request.auth.uid', '']],
+  ['own pick: by themselves', ['&& pick.by == request.auth.uid', '']],
+  ['own pick: a numeric time', ['&& pick.at is number', '']],
+  ['own pick: a deck still free', ['&& pick.deckId in free\n', '\n']],
+  ['own pick: not a deck driven in an earlier GP', ['&& (pick.deckId in fresh || fresh.size() == 0)', '']],
+  ['own pick: a driven deck when every free deck was driven', ['(pick.deckId in fresh || fresh.size() == 0)', '(pick.deckId in fresh)']],
+  // ---------------------------------------------------------------- matches
+  [
+    'matches created by organizers',
+    [
+      'allow create: if isAdminAfter(lid) && isNewMatch(mid, request.resource.data);',
+      'allow create: if isNewMatch(mid, request.resource.data);',
+    ],
+  ],
+  [
+    'new match: exactly the startRace fields',
+    [
+      "hasExactly(d, ['gp', 'round', 'table', 'p1', 'p2', 'd1', 'd2', 'g1', 'g2', 'status', 'reports',",
+      "d.keys().hasAll(['gp', 'round', 'table', 'p1', 'p2', 'd1', 'd2', 'g1', 'g2', 'status', 'reports',",
+    ],
+  ],
+  ['new match: the deck of p1', ['&& d.d1 is string && d.d2 is string', '&& d.d2 is string']],
+  ['new match: the deck of p2', ['&& d.d1 is string && d.d2 is string', '&& d.d1 is string']],
+  ['new match: no forfeit', ['&& d.adminResult == null\n        && d.forfeit == null;', '&& d.adminResult == null;']],
+  [
+    'organizer match update: players and decks never change',
+    [
+      "'forfeit', 'confirmedAt', 'updatedAt',\n          'updatedBy'])",
+      "'forfeit', 'confirmedAt', 'updatedAt',\n          'updatedBy', 'p1', 'p2', 'd1', 'd2'])",
+    ],
+  ],
+  ['forfeit: players of the match only', ['\n            && after.forfeit.hasOnly([resource.data.p1, resource.data.p2])', '']],
+  ['forfeit: at least one player', ['after.forfeit.size() >= 1 && ', '']],
+  ['forfeit: at most two players', [' && after.forfeit.size() <= 2', '']],
+  // A forfeit kept by an organizer write is recorded: the previous app's result and clear leave it in place.
+  [
+    'a kept forfeit is recorded',
+    [
+      "\n        && (resource.data.get('forfeit', null) == null || after.get('forfeit', null) == null\n" +
+        "          || (after.status == 'confirmed'\n" +
+        "            && (after.get('adminResult', null) == null || after.adminResult.get('forfeit', null) == after.forfeit)))",
+      '',
+    ],
+  ],
+  [
+    'a kept forfeit: a confirmed result',
+    [
+      "|| (after.status == 'confirmed'\n            && (after.get('adminResult', null) == null",
+      "|| (true\n            && (after.get('adminResult', null) == null",
+    ],
+  ],
+  ['a kept forfeit: the organizer result names it', ["after.adminResult.get('forfeit', null) == after.forfeit", 'true']],
+  ['no player report on a forfeit', ["&& before.get('forfeit', null) == null", '']],
+  [
+    'player report: never the forfeit',
+    [
+      "changesOnly(['reports', 'g1', 'g2', 'status', 'confirmedAt', 'updatedAt', 'updatedBy'])",
+      "changesOnly(['reports', 'g1', 'g2', 'status', 'confirmedAt', 'updatedAt', 'updatedBy', 'forfeit'])",
+    ],
+  ],
+  ['report state machine', ['&& isReportOutcome(before, after, mine, after.reports.get(opponent, null))', '']],
+  ['only own report key', ['&& after.reports.diff(before.reports).affectedKeys().hasOnly([me])', '']],
+  ['report by', ['&& mine.by == me', '']],
+  ['report updatedBy', ['&& after.updatedBy == me', '']],
+  ['reports only while racing', ["&& gpNow(lid, string(before.gp)).status == 'racing'", '']],
 ];
 
 const MUTATION_PARAM = new URLSearchParams(location.search).get('mutation');
@@ -194,6 +290,7 @@ const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const BASICS = new Set(['Plains', 'Island', 'Swamp', 'Mountain', 'Forest']);
+
 
 const lines = [];
 let passed = 0;
@@ -241,7 +338,8 @@ async function expectDenied(name, fn) {
   });
 }
 
-async function expectApiError(name, code, fn) {
+/** api.js must refuse with `code` before any request reaches the rules; `inspect(error)` checks the details. */
+async function expectApiError(name, code, fn, inspect) {
   await step(`API refuses ${name}`, async () => {
     let error = null;
     try {
@@ -252,6 +350,7 @@ async function expectApiError(name, code, fn) {
     assert(error, 'no error');
     assert(error.code === code, `expected ${code}, got ${error.code}: ${error.message}`);
     assert(!error.rules, `the rules answered first: ${error.message}`);
+    if (inspect) inspect(error);
   });
 }
 
@@ -266,10 +365,28 @@ function seeded(seed) {
   };
 }
 
+/** Sorted keys of a document, comma separated. */
+const keysOf = (doc) => Object.keys(doc).sort().join(',');
+
+/** JSON with the map keys sorted: compares documents whatever the order of their fields. */
+function canon(value) {
+  const sortKeys = (v) => {
+    if (Array.isArray(v)) return v.map(sortKeys);
+    if (v !== null && typeof v === 'object') {
+      const out = {};
+      for (const k of Object.keys(v).sort()) out[k] = sortKeys(v[k]);
+      return out;
+    }
+    return v;
+  };
+  return JSON.stringify(sortKeys(value));
+}
+
 const P = {
   user: (u) => `users/${u}`,
   league: (l) => `leagues/${l}`,
   invite: (l) => `leagues/${l}/private/invite`,
+
   joinRequests: (l) => `leagues/${l}/joinRequests`,
   joinRequest: (l, u) => `leagues/${l}/joinRequests/${u}`,
   participant: (l, p) => `leagues/${l}/participants/${p}`,
@@ -352,7 +469,7 @@ function makeEnv() {
       const gp = db.typedDoc(P.gp(l, n));
       assert(gp, `no GP ${n}`);
       const v = gp.revealAt;
-      if (v === null) return null;
+      if (v === null || v === undefined) return null;
       assert(v instanceof RTimestamp, `revealAt of GP ${n} is not a Timestamp: ${JSON.stringify(v)}`);
       return v.ms;
     },
@@ -418,9 +535,53 @@ async function writeListAndReceipt(db, l, deckId, ownerId, gp, by, deck, extra =
   return data;
 }
 
+/** A match in the writeRound shape (a Swiss pairing + no result, no forfeit); `extra` overrides fields. */
+function newMatchData(m, extra = {}) {
+  return {
+    gp: m.gp,
+    round: m.round,
+    table: m.table,
+    p1: m.p1,
+    p2: m.p2,
+    d1: m.d1,
+    d2: m.d2,
+    g1: null,
+    g2: null,
+    status: 'pending',
+    reports: {},
+    adminResult: null,
+    forfeit: null,
+    confirmedAt: null,
+    updatedAt: null,
+    updatedBy: null,
+    ...extra,
+  };
+}
+
+/** Settings as the first version of the app stored them (observed on the live championship). */
+function prevSettings(extra = {}) {
+  return {
+    gpCount: 4,
+    decksPerConstructor: 2,
+    minMain: 60,
+    maxSide: 15,
+    maxCopies: 4,
+    maxChanges: 5,
+    sets: ['dsk', 'dft', 'eoe'],
+    pointsByPilots: { 3: [10, 6, 3], 4: [10, 6, 3, 1], 5: [10, 6, 3, 1, 0] },
+    ...extra,
+  };
+}
+
+/** A GP document as the first version of the app created it (round robin: no draftDecks, driven, byes, absent). */
+function prevGpDoc(n) {
+  const { draftDecks, driven, byes, absent, ...rest } = newGpDoc(n);
+  return { ...rest, tiebreaks: [] };
+}
+
 /**
- * The requests of a startRace: deletes of the stale matches of GP n (batches of at most 19), then the matches
- * (batches of at most 5, `count` of them), then the GP update on its own, last.
+ * The requests of a startRace or pairNextRound: deletes of the stale matches of GP n (batches of at most 19), then the matches
+ * (batches of at most 4, `count` of them), then the GP update on its own, last.
  */
 function checkRaceRequests(reqs, l, n, count, staleDeletes = 0) {
   const describe = () =>
@@ -485,9 +646,48 @@ async function main() {
     lines.push(`    info: ${report.functions} functions, ${allows} allow statements, max static call depth ${report.maxDepth}`);
   });
 
-  // ============================================================================ league 1: seeded season
+  /** The matches of GP n of a league (public read), by id. */
+  const gpMatches = async (l, n) =>
+    (await db.getCollection(P.matches(l))).filter((m) => Number(m.gp) === n).sort((a, b) => (a.id < b.id ? -1 : 1));
+
+  /** First delivery of watchLeague (then unsubscribed). */
+  const watchOnce = (l) =>
+    new Promise((resolve, reject) => {
+      const stop = api.watchLeague(l, (d, e) => {
+        stop();
+        if (e) reject(e);
+        else resolve(d);
+      });
+    });
+
+  /**
+   * Right after startRace(n): the GP is racing with the pilots of the draft order and the decks they picked, and
+   * its matches are round 1 only: every pilot (but the bye) once, with the deck they picked, no result, no forfeit.
+   */
+  async function checkRaceState(l, n) {
+    const gp = await env.raw(P.gp(l, n));
+    assert(gp.status === 'racing', `GP ${n} is ${gp.status}`);
+    assert(canon(gp.pilots) === canon(gp.draftOrder), 'pilots of the GP');
+    const picked = Object.fromEntries(gp.picks.map((p) => [p.pid, p.deckId]));
+    assert(canon(gp.deckByPilot) === canon(picked), 'decks of the GP');
+    assert(canon(gp.absent) === '[]', 'absent pilots at the start');
+    const stored = await gpMatches(l, n);
+    const seated = stored.flatMap((m) => [m.p1, m.p2]);
+    const bye = gp.byes['1'] || null;
+    assert(stored.every((m) => m.round === 1), 'matches of other rounds');
+    assert(canon([...seated, ...(bye ? [bye] : [])].sort()) === canon([...gp.pilots].sort()), `round 1 seats ${seated}`);
+    assert((bye !== null) === (gp.pilots.length % 2 === 1), `bye ${bye}`);
+    const fresh = stored.every(
+      (m) =>
+        m.d1 === gp.deckByPilot[m.p1] && m.d2 === gp.deckByPilot[m.p2] && m.status === 'pending' && m.g1 === null &&
+        m.g2 === null && m.forfeit === null && m.adminResult === null
+    );
+    assert(fresh, 'a new match has another deck, a result or a forfeit');
+  }
+
+  // ============================================================================ league 1: the seeded season
   let lid = null;
-  await step('seedDemoLeague midseason (create, invite, 3 joins, 8 decks + lists, schedule, draft, race, reports, completeGp)', async () => {
+  await step('seedDemoLeague midseason (create, invite, 5 joins, 8 decks + lists, reveal, GP 1 drafted and raced with a forfeit, completeGp)', async () => {
     lid = await seedDemoLeague({ api, auth: env.auth, pool: POOL, stage: 'midseason' });
   });
   if (!lid) {
@@ -499,6 +699,8 @@ async function main() {
   const bruno = env.uid('Bruno');
   const carla = env.uid('Carla');
   const dario = env.uid('Dario');
+  const elena = env.uid('Elena');
+  const fabio = env.uid('Fabio');
   const allDecks = [anna, bruno, carla, dario].flatMap((p) => [`${p}_1`, `${p}_2`]);
   const mallory = env.as('Mallory');
   const nico = env.as('Nico');
@@ -508,25 +710,25 @@ async function main() {
     await env.signOut();
     const league = await api.getLeague(lid);
     assert(league && league.currentGp === 2, 'league');
-    const data = await new Promise((resolve, reject) => {
-      const stop = api.watchLeague(lid, (d, e) => {
-        stop();
-        if (e) reject(e);
-        else resolve(d);
-      });
-    });
-    assert(data && data.gps.length === 2 && data.matches.length === 6 && data.decks.length === 8, 'watch data');
+    assert(league.settings.matchPoints.join() === '3,2,1,0' && league.settings.roundsPerGp === 3, 'settings');
+    const data = await watchOnce(lid);
+    assert(data && data.gps.length === 2 && data.matches.length === 9 && data.decks.length === 8, 'watch data');
     assert(data.decks.every((d) => !('moxfieldUrl' in d)), 'a public deck carries a Moxfield link');
+    assert(
+      data.matches.every((m) => typeof m.d1 === 'string' && typeof m.d2 === 'string' && 'forfeit' in m),
+      'a match without decks or forfeit field'
+    );
+    assert(data.matches.filter((m) => forfeitOf(m).length === 1).length === 1, 'the forfeit of GP 1');
   });
-  await step('listMyLeagues (Bruno) and proposeDraftOrder (signed out)', async () => {
+  await step('listMyLeagues (Bruno)', async () => {
     env.as('Bruno');
     const list = await api.listMyLeagues();
     assert(list.some((x) => x.id === lid && !x.isAdmin), 'Bruno list');
-    await env.signOut();
-    const proposal = await api.proposeDraftOrder(lid, 2);
-    assert(proposal.order.length === 4, 'proposal');
   });
-  await expectDenied('signed-out lists every league', () => db.getCollection('leagues'));
+  await expectDenied('signed-out lists every league', async () => {
+    await env.signOut();
+    await db.getCollection('leagues');
+  });
   await expectDenied('user reads another user document', async () => {
     env.as('Mallory');
     await db.getDoc(P.user(anna));
@@ -601,9 +803,11 @@ async function main() {
     settings: normalizeSettings({}),
     ...extra,
   });
-  await step('ALLOW create a league with exactly the createLeague shape', async () => {
+  await step('ALLOW create a league with exactly the createLeague shape (match points in the settings)', async () => {
     env.as('Mallory');
     await db.setDoc('leagues/malloryLeague1', newLeague(mallory));
+    const stored = await env.raw('leagues/malloryLeague1');
+    assert(keysOf(stored.settings) === keysOf(DEFAULT_SETTINGS) && !('pointsByPilots' in stored.settings), keysOf(stored.settings));
   });
   await expectDenied('create a league with another organizer', async () => {
     env.as('Mallory');
@@ -633,6 +837,14 @@ async function main() {
     env.as('Mallory');
     await db.setDoc('leagues/malloryLeague8', newLeague(mallory, { name: 'x'.repeat(61) }));
   });
+  await expectDenied('create a league with three match points', async () => {
+    env.as('Mallory');
+    await db.setDoc('leagues/malloryLeague9', newLeague(mallory, { settings: { ...normalizeSettings({}), matchPoints: [3, 2, 1] } }));
+  });
+  await expectDenied('create a league with the match points as text', async () => {
+    env.as('Mallory');
+    await db.setDoc('leagues/malloryLeague9', newLeague(mallory, { settings: { ...normalizeSettings({}), matchPoints: '3210' } }));
+  });
   await expectDenied('signed-out creates a league', async () => {
     await env.signOut();
     await db.setDoc('leagues/malloryLeague9', newLeague(mallory));
@@ -655,77 +867,33 @@ async function main() {
     env.as('Carla');
     assert(await db.getDoc(P.joinRequest(lid, carla)), 'own request');
     env.as('Anna');
-    assert((await db.getCollection(P.joinRequests(lid))).length === 3, 'list');
+    assert((await db.getCollection(P.joinRequests(lid))).length === 5, 'list');
   });
   await expectDenied('join request written for another user', async () => {
     env.as('Nico');
     await db.setDoc(P.joinRequest(lid, carla), { code, at: SERVER_TIME });
   });
-  /** A self-join written directly (join request + participant), as joinLeague does; each field can be forged. */
+  /**
+   * A self-join written directly (join request + participant, + users/{uid} with `withUser`), as joinLeague (also
+   * the previous app's) does; each field can be forged.
+   */
   const joinBatch = (options) => {
-    const { who = nico, c = code, joinedGp = 2, isConstructor = false, managed = false } = options;
-    const { pid = who, uidField = pid, withRequest = true, l = lid } = options;
+    const { who = nico, name = 'Nico', c = code, joinedGp = 2, isConstructor = false, managed = false } = options;
+    const { pid = who, uidField = pid, withRequest = true, withUser = false, l = lid } = options;
     const ops = [];
     if (withRequest) ops.push({ type: 'set', path: P.joinRequest(l, who), data: { code: c, at: SERVER_TIME } });
     ops.push({
       type: 'set',
       path: P.participant(l, pid),
-      data: { uid: uidField, displayName: 'Nico', isConstructor, active: true, managed, joinedAt: SERVER_TIME, joinedGp },
+      data: { uid: uidField, displayName: name, isConstructor, active: true, managed, joinedAt: SERVER_TIME, joinedGp },
     });
+    if (withUser) {
+      ops.push({ type: 'set', path: P.user(who), data: { displayName: name, leagues: arrayUnion(l) }, merge: true });
+    }
     return db.batch(ops);
   };
-  await expectDenied('self-join with a wrong code', async () => {
-    env.as('Nico');
-    await joinBatch({ c: 'WRONGCODE2' });
-  });
-  await expectDenied('self-join without writing the join request', async () => {
-    env.as('Nico');
-    await joinBatch({ withRequest: false });
-  });
-  await expectDenied('self-join from GP 1 while GP 2 is being prepared', async () => {
-    env.as('Nico');
-    await joinBatch({ joinedGp: 1 });
-  });
-  await expectDenied('self-join from GP 3 while GP 2 is in development', async () => {
-    env.as('Nico');
-    await joinBatch({ joinedGp: 3 });
-  });
-  await expectDenied('self-join as constructor mid-season', async () => {
-    env.as('Nico');
-    await joinBatch({ isConstructor: true });
-  });
-  await expectDenied('self-join as a managed participant', async () => {
-    env.as('Nico');
-    await joinBatch({ managed: true });
-  });
-  await expectDenied('self-join creating someone else', async () => {
-    env.as('Nico');
-    await joinBatch({ pid: 'someoneElse' });
-  });
-  await expectDenied('self-join with uid of another user', async () => {
-    env.as('Nico');
-    await joinBatch({ uidField: carla });
-  });
-  await step('Elena joins through the API: pilot only, joinedGp 2 (code checked by the rules)', async () => {
-    const elena = env.as('Elena');
-    await api.joinLeague(lid, code.toLowerCase(), { displayName: 'Elena', isConstructor: true });
-    const p = await env.raw(P.participant(lid, elena));
-    assert(p && p.joinedGp === 2 && p.isConstructor === false && p.managed === false, JSON.stringify(p));
-  });
-  await step('Fabio with a wrong code: the batch is denied and mapped to the invite message', async () => {
-    const fabio = env.as('Fabio');
-    let error = null;
-    try {
-      await api.joinLeague(lid, 'ABCDEFGHJK', { displayName: 'Fabio' });
-    } catch (e) {
-      error = e;
-    }
-    assert(error && error.code === 'permission-denied' && /invito/.test(error.message), error && error.message);
-    assert(!(await env.raw(P.participant(lid, fabio))), 'no participant');
-    assert(!(await env.raw(P.joinRequest(lid, fabio))), 'no join request');
-  });
   await step('Elena joins again: refused, league re-added to users/{uid}', async () => {
-    const elena = env.as('Elena');
+    env.as('Elena');
     await db.setDoc(P.user(elena), { leagues: [] }, { merge: true });
     let error = null;
     try {
@@ -737,24 +905,10 @@ async function main() {
     assert((await env.raw(P.user(elena))).leagues.includes(lid), 'league re-added');
   });
   await expectDenied('a participant re-joins over the existing document (same name)', async () => {
-    const elena = env.as('Elena');
-    await db.batch([
-      { type: 'set', path: P.joinRequest(lid, elena), data: { code, at: SERVER_TIME } },
-      {
-        type: 'set',
-        path: P.participant(lid, elena),
-        data: {
-          uid: elena,
-          displayName: 'Elena',
-          isConstructor: false,
-          active: true,
-          managed: false,
-          joinedAt: SERVER_TIME,
-          joinedGp: 2,
-        },
-      },
-    ]);
+    env.as('Elena');
+    await joinBatch({ who: elena, name: 'Elena' });
   });
+
   await expectDenied('join request with a 65-character code', async () => {
     env.as('Nico');
     await db.setDoc(P.joinRequest(lid, nico), { code: 'A'.repeat(65), at: SERVER_TIME });
@@ -770,6 +924,14 @@ async function main() {
   await step('ALLOW user document written as createLeague/joinLeague do (merge, arrayUnion)', async () => {
     env.as('Nico');
     await db.setDoc(P.user(nico), { displayName: 'Nico', leagues: [] }, { merge: true });
+  });
+  await step('ALLOW a user writes only his join request (right code) while registrations are open', async () => {
+    env.as('Nico');
+    await db.setDoc(P.joinRequest(lid, nico), { code, at: SERVER_TIME });
+  });
+  await step('organizer renames the league and closes the registrations (API)', async () => {
+    env.as('Anna');
+    await api.updateLeague(lid, { name: 'Campionato rinominato', registrationOpen: false });
   });
 
   // ---------------------------------------------------------------- participants
@@ -825,17 +987,14 @@ async function main() {
     env.as('Carla');
     await api.updateParticipant(lid, carla, { displayName: 'Carla B.' });
   });
-  let ugo = null;
-  await step('organizer adds a managed pilot and toggles active / joinedGp (API)', async () => {
+  await step('organizer deactivates and reactivates a pilot, changes joinedGp and the name (API)', async () => {
     env.as('Anna');
-    ugo = await api.addManagedParticipant(lid, { displayName: 'Ugo' });
-    assert(/^m_[A-Za-z0-9]{20}$/.test(ugo), ugo);
-    await api.updateParticipant(lid, ugo, { active: false });
-    await api.updateParticipant(lid, ugo, { active: true, joinedGp: 2, displayName: 'Ugo R.' });
+    await api.updateParticipant(lid, fabio, { active: false });
+    await api.updateParticipant(lid, fabio, { active: true, joinedGp: 1, displayName: 'Fabio R.' });
   });
-  await expectApiError('a managed constructor mid-season', 'failed-precondition', async () => {
+  await expectApiError('a pilot made constructor after the GP 1 reveal', 'failed-precondition', async () => {
     env.as('Anna');
-    await api.addManagedParticipant(lid, { displayName: 'Vito', isConstructor: true, joinedGp: 1 });
+    await api.updateParticipant(lid, elena, { isConstructor: true });
   });
 
   // ---------------------------------------------------------------- deck meta after the GP 1 reveal
@@ -875,6 +1034,11 @@ async function main() {
   await expectDenied('owner deletes his deck', async () => {
     env.as('Bruno');
     await db.deleteDoc(P.deck(lid, `${bruno}_2`));
+  });
+  await step('organizer withdraws a deck and puts it back in (API)', async () => {
+    env.as('Anna');
+    await api.setDeckActive(lid, `${dario}_2`, false);
+    await api.setDeckActive(lid, `${dario}_2`, true);
   });
 
   // ---------------------------------------------------------------- GP 2 lists (development, not revealed)
@@ -1098,36 +1262,40 @@ async function main() {
     await db.deleteDoc(P.decklist(lid, `${dario}_1`, 2));
   });
 
-  // ---------------------------------------------------------------- league management (organizers)
-  await step('a user writes only his join request (right code) while registrations are open', async () => {
-    env.as('Nico');
-    await db.setDoc(P.joinRequest(lid, nico), { code, at: SERVER_TIME });
-  });
-  await step('organizer renames the league, closes and reopens registrations (API)', async () => {
+  // ---------------------------------------------------------------- a constructor who withdraws ("Ritiri")
+  // His decks race on with the last list he delivered: no list of his own while he is withdrawn (direct writes),
+  // while an organizer can still deliver one.
+  await step('organizer withdraws Dario (a constructor) after the GP 1 reveal (API)', async () => {
     env.as('Anna');
-    await api.updateLeague(lid, { name: 'Campionato rinominato', registrationOpen: false });
+    await api.updateParticipant(lid, dario, { active: false });
+    assert((await env.raw(P.participant(lid, dario))).active === false, 'Dario still active');
   });
-  await expectDenied('self-join while registrations are closed (right code)', async () => {
-    env.as('Nico');
-    await joinBatch({});
+  await expectDenied('a withdrawn constructor writes list + receipt of his deck (the saveDecklist batch)', async () => {
+    env.as('Dario');
+    await writeListAndReceipt(db, lid, `${dario}_2`, dario, 2, dario, DECKS[7]);
   });
-  await expectDenied('participant written alone after registrations closed (join request already there)', async () => {
-    env.as('Nico');
-    await joinBatch({ withRequest: false });
+  await expectDenied('a withdrawn constructor writes only the list of his deck', async () => {
+    env.as('Dario');
+    await db.setDoc(P.decklist(lid, `${dario}_2`, 2), await listData(`${dario}_2`, dario, 2, dario, DECKS[7]));
   });
-  await step('organizer reopens registrations (API)', async () => {
+  await step('organizer still delivers a list for a deck of the withdrawn Dario (API)', async () => {
     env.as('Anna');
-    await api.updateLeague(lid, { registrationOpen: true });
+    const r = await api.saveDecklist(lid, { deckId: `${dario}_1`, text: DECKS[6].text });
+    const sub = (await env.raw(P.deck(lid, `${dario}_1`))).submissions[2];
+    assert(sub.fingerprint === r.fingerprint && sub.by === anna, `receipt ${JSON.stringify(sub)}`);
   });
-  await expectApiError('settings after the season started', 'failed-precondition', async () => {
+  await step('organizer reinstates Dario (API)', async () => {
+    env.as('Anna');
+    await api.updateParticipant(lid, dario, { active: true });
+  });
+
+  // ---------------------------------------------------------------- league management and GP documents
+  await expectApiError('settings after the GP 1 reveal', 'failed-precondition', async () => {
     env.as('Anna');
     await api.updateLeague(lid, { settings: { maxChanges: 6 } });
   });
-  await step('organizer withdraws and reinstates a deck; GP 2 schedule with reveal in 1 hour (API)', async () => {
+  await step('GP 2 schedule: reveal in 1 hour (a Timestamp), then the date changed and cleared (API)', async () => {
     env.as('Anna');
-    await api.setDeckActive(lid, `${dario}_2`, false);
-    assert((await env.raw(P.deck(lid, `${dario}_2`))).active === false, 'withdrawn');
-    await api.setDeckActive(lid, `${dario}_2`, true);
     const planned = env.now() + HOUR;
     await api.setGpSchedule(lid, 2, { date: '2026-01-20T21:00', revealAt: planned });
     assert(env.revealAt(lid, 2) === planned, 'revealAt stored as a Timestamp');
@@ -1142,18 +1310,64 @@ async function main() {
     env.as('Anna');
     await db.updateDoc(P.gp(lid, 2), { revealAt: env.now() + 2 * HOUR });
   });
-  await expectDenied('player starts the draft', async () => {
+  await expectDenied('organizer changes the number of a GP', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.gp(lid, 2), { number: 5 });
+  });
+  await expectDenied('organizer puts a GP in an unknown status', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.gp(lid, 2), { status: 'paused' });
+  });
+  await expectDenied('player opens the draft of a GP', async () => {
     env.as('Carla');
-    await db.updateDoc(P.gp(lid, 2), { status: 'draft', draftOrder: [carla, bruno], picks: [], pickedDeckIds: [] });
+    await db.updateDoc(P.gp(lid, 2), { status: 'draft', draftOrder: [carla, bruno, anna, dario, elena, fabio] });
+  });
+  await expectDenied('player starts the race of a GP', async () => {
+    env.as('Carla');
+    await db.updateDoc(P.gp(lid, 2), { status: 'racing', startedAt: SERVER_TIME });
+  });
+  await expectDenied('player picks a deck while the GP is in development', async () => {
+    env.as('Carla');
+    await db.updateDoc(P.gp(lid, 2), {
+      picks: [{ pid: carla, deckId: allDecks[0], at: env.now(), by: carla }],
+      pickedDeckIds: [allDecks[0]],
+    });
   });
   await expectDenied('player creates a GP', async () => {
     env.as('Carla');
-    await db.setDoc(P.gp(lid, 3), { number: 3 });
+    await db.setDoc(P.gp(lid, 3), newGpDoc(3));
   });
   await expectDenied('player deletes a GP', async () => {
     env.as('Carla');
     await db.deleteDoc(P.gp(lid, 1));
   });
+  // GP documents created by an organizer: exactly newGpDoc (the GP 9 does not exist, every write is a create).
+  const gpDenials = [
+    ['a GP in the shape of the first version (round robin)', '9', prevGpDoc(9)],
+    ['a GP with an extra field (the tiebreaks of the first version)', '9', { ...newGpDoc(9), tiebreaks: [] }],
+    ['a GP in draft', '9', { ...newGpDoc(9), status: 'draft' }],
+    ['a GP with a draft order', '9', { ...newGpDoc(9), draftOrder: [anna] }],
+    ['a GP with decks in the draft', '9', { ...newGpDoc(9), draftDecks: [`${anna}_1`] }],
+    ['a GP with decks driven', '9', { ...newGpDoc(9), driven: { [anna]: [`${anna}_1`] } }],
+    ['a GP with a pick', '9', { ...newGpDoc(9), picks: [{ pid: anna, deckId: `${anna}_1`, at: env.now(), by: anna }] }],
+    ['a GP with a picked deck', '9', { ...newGpDoc(9), pickedDeckIds: [`${anna}_1`] }],
+    ['a GP with a bye', '9', { ...newGpDoc(9), byes: { 1: anna } }],
+    ['a GP with an absent pilot', '9', { ...newGpDoc(9), absent: [anna] }],
+    ['a GP under the id 01', '01', newGpDoc(1)],
+    ['a GP whose number is not its id', '9', { ...newGpDoc(9), number: 8 }],
+    ['a GP already racing', '9', { ...newGpDoc(9), status: 'racing' }],
+    ['a GP with its lists already revealed', '9', { ...newGpDoc(9), revealAt: SERVER_TIME }],
+    ['a GP with pilots', '9', { ...newGpDoc(9), pilots: [anna] }],
+    ['a GP with the decks assigned', '9', { ...newGpDoc(9), deckByPilot: { [anna]: `${anna}_1` } }],
+    ['a GP with a penalty', '9', { ...newGpDoc(9), penalties: [{ pid: bruno, reason: 'x', by: anna, at: env.now() }] }],
+    ['a GP with results', '9', { ...newGpDoc(9), final: { winners: [anna] } }],
+  ];
+  for (const [name, n, data] of gpDenials) {
+    await expectDenied(`organizer creates ${name}`, async () => {
+      env.as('Anna');
+      await db.setDoc(P.gp(lid, n), data);
+    });
+  }
 
   await step('organizer publishes the GP 2 lists now: revealAt = server time of the request (API)', async () => {
     env.as('Anna');
@@ -1185,404 +1399,643 @@ async function main() {
   });
 
   // ---------------------------------------------------------------- GP 2 draft
-  let order = [];
-  await step('organizer starts the GP 2 draft in standings order (6 pilots)', async () => {
-    env.as('Anna');
-    const revealed = env.revealAt(lid, 2);
-    const r = await api.startDraft(lid, 2);
-    order = r.order;
-    assert(order.length === 6 && r.method === 'standings', JSON.stringify(r));
-    assert(env.revealAt(lid, 2) === revealed, 'a past reveal time was rewritten');
+  await expectApiError('the GP 2 draft started by a player', 'permission-denied', async () => {
+    env.as('Bruno');
+    await api.startDraft(lid, 2);
   });
-  const gp1 = await env.raw(P.gp(lid, 1));
-  const pickUpdate = (gp, entry) => ({
-    picks: [...gp.picks, { at: env.now(), ...entry }],
-    pickedDeckIds: [...gp.pickedDeckIds, entry.deckId],
-  });
-  const humanPlayers = new Set([bruno, carla, dario, env.uid('Elena')]);
-  let attacksDone = false;
-  let takenDone = false;
-  let previousDone = false;
-  let undoDone = false;
-  await step('the whole GP 2 draft (pilots pick themselves, organizer picks for the managed pilot)', async () => {
-    for (let turn = 0; turn < order.length; turn += 1) {
-      const pid = order[turn];
-      let gp = await env.raw(P.gp(lid, 2));
-      const prev = previousDeckOf(gp1, pid);
-      const available = allDecks.filter((id) => !gp.pickedDeckIds.includes(id) && id !== prev);
-      if (!attacksDone && humanPlayers.has(pid) && turn + 1 < order.length) {
-        attacksDone = true;
-        const name = env.nameOf(pid);
-        const other = order[turn + 1];
-        const attacker = [...humanPlayers].find((p) => p !== pid);
-        await expectDenied('pick out of turn', async () => {
-          env.as(env.nameOf(attacker));
-          await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid: attacker, deckId: available[0], by: attacker }));
-        });
-        await expectDenied('pilot on turn picks with another pid', async () => {
-          env.as(name);
-          await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid: other, deckId: available[0], by: pid }));
-        });
-        await expectDenied('pilot on turn picks with another "by"', async () => {
-          env.as(name);
-          await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid, deckId: available[0], by: anna }));
-        });
-        if (gp.pickedDeckIds.length > 0) {
-          await expectDenied('pilot picks a deck already taken', async () => {
-            env.as(name);
-            await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid, deckId: gp.pickedDeckIds[0], by: pid }));
-          });
-          await expectDenied('pilot rewrites an earlier pick', async () => {
-            env.as(name);
-            const picks = gp.picks.map((p, i) => (i === 0 ? { ...p, deckId: available[1] } : p));
-            await db.updateDoc(P.gp(lid, 2), {
-              picks: [...picks, { pid, deckId: available[0], at: env.now(), by: pid }],
-              pickedDeckIds: [...picks.map((p) => p.deckId), available[0]],
-            });
-          });
-        }
-        await expectDenied('pilot appends two picks', async () => {
-          env.as(name);
-          const once = pickUpdate(gp, { pid, deckId: available[0], by: pid });
-          await db.updateDoc(P.gp(lid, 2), {
-            picks: [...once.picks, { pid, deckId: available[1], at: env.now(), by: pid }],
-            pickedDeckIds: [...once.pickedDeckIds, available[1]],
-          });
-        });
-        await expectDenied('pilot picks a deck of another league', async () => {
-          env.as(name);
-          await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid, deckId: 'noSuchDeck_1', by: pid }));
-        });
-        await expectDenied('pilot picks and also changes the draft order', async () => {
-          env.as(name);
-          await db.updateDoc(P.gp(lid, 2), {
-            ...pickUpdate(gp, { pid, deckId: available[0], by: pid }),
-            draftOrder: [...gp.draftOrder].reverse(),
-          });
-        });
-        await expectDenied('pilot picks with mismatched pickedDeckIds', async () => {
-          env.as(name);
-          const u = pickUpdate(gp, { pid, deckId: available[0], by: pid });
-          u.pickedDeckIds[u.pickedDeckIds.length - 1] = available[1];
-          await db.updateDoc(P.gp(lid, 2), u);
-        });
-        await step('organizer withdraws a deck; the pilot cannot pick it', async () => {
-          env.as('Anna');
-          await api.setDeckActive(lid, available[0], false);
-        });
-        await expectDenied('pilot picks a withdrawn deck', async () => {
-          env.as(name);
-          await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid, deckId: available[0], by: pid }));
-        });
-        env.as('Anna');
-        await api.setDeckActive(lid, available[0], true);
-        gp = await env.raw(P.gp(lid, 2));
-      }
-      if (!takenDone && humanPlayers.has(pid) && gp.picks.length > 0) {
-        takenDone = true;
-        const name = env.nameOf(pid);
-        await expectDenied('pilot picks a deck already taken', async () => {
-          env.as(name);
-          await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid, deckId: gp.pickedDeckIds[0], by: pid }));
-        });
-        await expectDenied('pilot picks and rewrites who made an earlier pick (decks unchanged)', async () => {
-          env.as(name);
-          const u = pickUpdate(gp, { pid, deckId: available[0], by: pid });
-          u.picks[0] = { ...u.picks[0], by: pid };
-          await db.updateDoc(P.gp(lid, 2), u);
-        });
-        await expectDenied('pilot appends two picks but one pickedDeckId', async () => {
-          env.as(name);
-          const u = pickUpdate(gp, { pid, deckId: available[0], by: pid });
-          u.picks.push({ pid, deckId: available[1], at: env.now(), by: pid });
-          await db.updateDoc(P.gp(lid, 2), u);
-        });
-      }
-      if (!previousDone && humanPlayers.has(pid) && prev && !gp.pickedDeckIds.includes(prev)) {
-        previousDone = true;
-        const name = env.nameOf(pid);
-        await expectDenied('pilot picks the deck he played in GP 1', async () => {
-          env.as(name);
-          await db.updateDoc(P.gp(lid, 2), pickUpdate(gp, { pid, deckId: prev, by: pid }));
-        });
-        await expectApiError('the deck played in GP 1', 'failed-precondition', async () => {
-          env.as(name);
-          await api.makePick(lid, 2, prev);
-        });
-      }
-      const pick = async () => {
-        if (pid === ugo) {
-          env.as('Anna');
-          await api.makePick(lid, 2, available[0], { pid });
-        } else {
-          env.as(env.nameOf(pid));
-          await api.makePick(lid, 2, available[0]);
-        }
-      };
-      await pick();
-      if (!undoDone && turn === 1) {
-        undoDone = true;
-        const picked = await env.raw(P.gp(lid, 2));
-        const last = picked.picks[picked.picks.length - 1];
-        const shown = { count: picked.picks.length, pid: last.pid, deckId: last.deckId };
-        await expectApiError('undo when the pick shown is not the last one any more (expect)', 'failed-precondition', async () => {
-          env.as('Anna');
-          const first = picked.picks[0];
-          await api.undoLastPick(lid, 2, { expect: { count: picked.picks.length - 1, pid: first.pid, deckId: first.deckId } });
-        });
-        await expectApiError('a pilot undoes the last pick', 'permission-denied', async () => {
-          env.as(env.nameOf(humanPlayers.has(pid) ? pid : bruno));
-          await api.undoLastPick(lid, 2, { expect: shown });
-        });
-        await expectDenied('a pilot removes the last pick', async () => {
-          env.as(env.nameOf(humanPlayers.has(pid) ? pid : bruno));
-          await db.updateDoc(P.gp(lid, 2), { picks: picked.picks.slice(0, -1), pickedDeckIds: picked.pickedDeckIds.slice(0, -1) });
-        });
-        await step('organizer undoes the pick shown (expect matches), the pilot picks again (API)', async () => {
-          env.as('Anna');
-          const undone = await api.undoLastPick(lid, 2, { expect: shown });
-          assert(undone.pid === last.pid && undone.deckId === last.deckId, JSON.stringify(undone));
-          assert((await env.raw(P.gp(lid, 2))).picks.length === picked.picks.length - 1, 'not undone');
-          await pick();
-        });
-      }
-    }
-    assert(attacksDone, 'draft attacks did not run');
-    assert(takenDone, 'taken-deck attacks did not run');
-    assert(previousDone, 'previous-deck attack did not run');
-    assert(undoDone, 'undo did not run');
-  });
-
-  // ---------------------------------------------------------------- GP 2 race
-  let matches = [];
-  await step('organizer starts the GP 2 race: 15 matches in batches of 4, then the GP (API)', async () => {
+  let order2 = [];
+  await step('organizer starts the GP 2 draft (one GP update): standings order, every deck with a list, the decks each pilot drove; then a manual order (API)', async () => {
     env.as('Anna');
     const from = db.stats.requests.length;
-    matches = await api.startRace(lid, 2);
-    assert(matches.length === 15, `${matches.length} matches`);
-    checkRaceRequests(env.requestsSince(from), lid, 2, 15);
+    const r = await api.startDraft(lid, 2);
+    const reqs = env.requestsSince(from);
+    assert(reqs.length === 1 && reqs[0].ops.length === 1 && reqs[0].ops[0].path === P.gp(lid, 2), 'one GP update');
+    const gp = await env.raw(P.gp(lid, 2));
+    const gp1 = await env.raw(P.gp(lid, 1));
+    assert(gp.status === 'draft' && gp.orderMethod === 'standings' && canon(gp.draftOrder) === canon(r.order), JSON.stringify(gp));
+    assert(canon([...gp.draftOrder].sort()) === canon([...gp1.pilots].sort()), `draft order ${gp.draftOrder}`);
+    assert(canon(gp.draftDecks) === canon([...allDecks].sort()), `draftDecks ${gp.draftDecks}`);
+    for (const pid of gp.draftOrder) {
+      assert(canon(gp.driven[pid]) === canon([gp1.deckByPilot[pid]]), `driven by ${env.nameOf(pid)}: ${gp.driven[pid]}`);
+    }
+    // The attacked picks are by players (Anna's own writes are organizer writes; the demo GP 1 results, hence the
+    // standings order, are random): the organizer restarts the draft, no pick yet, with herself third.
+    const manual = gp.draftOrder.filter((pid) => pid !== anna);
+    manual.splice(2, 0, anna);
+    await api.startDraft(lid, 2, { order: manual });
+    const again = await env.raw(P.gp(lid, 2));
+    assert(again.orderMethod === 'manual' && canon(again.draftOrder) === canon(manual) && again.picks.length === 0, JSON.stringify(again));
+    assert(canon(again.draftDecks) === canon(gp.draftDecks) && canon(again.driven) === canon(gp.driven), 'draft decks or driven changed');
+    order2 = manual;
   });
-  const humanMatches = matches.filter((m) => humanPlayers.has(m.p1) && humanPlayers.has(m.p2));
-  const [mA, mB] = humanMatches;
-  const outsider = [bruno, carla, dario, env.uid('Elena')].find((p) => mA && p !== mA.p1 && p !== mA.p2);
+  if (order2.length !== 6) {
+    finish(env);
+    return;
+  }
+  const [first2, second2] = order2;
+  const last2 = order2[5];
+  /** A GP update appending the pick of `pid` in the makePick shape; `extra` overrides fields of the pick. */
+  const pickPatch = (gp, pid, deckId, extra = {}) => ({
+    picks: [...gp.picks, { pid, deckId, at: env.now(), by: pid, ...extra }],
+    pickedDeckIds: [...gp.pickedDeckIds, deckId],
+  });
+  const draft2 = await env.raw(P.gp(lid, 2));
+  const fresh1 = allowedDecks(draft2, first2).decks[0];
+  const fresh2 = allowedDecks(draft2, second2).decks.find((id) => id !== fresh1);
+  const twice = pickPatch(draft2, first2, fresh1);
+  twice.picks.push({ pid: second2, deckId: fresh2, at: env.now(), by: first2 });
+  const pickDenials = [
+    ['a pilot picks out of turn', second2, pickPatch(draft2, second2, fresh2)],
+    ['the pilot on turn picks the deck they drove in GP 1 (other decks are free)', first2, pickPatch(draft2, first2, draft2.driven[first2][0])],
+    ['the pilot on turn picks a deck outside the draft', first2, pickPatch(draft2, first2, `${anna}_9`)],
+    ['the pilot on turn picks for another pilot', first2, pickPatch(draft2, second2, fresh1, { by: first2 })],
+    ['the pilot on turn records the pick as made by the organizer', first2, pickPatch(draft2, first2, fresh1, { by: anna })],
+    ['the pilot on turn picks with an extra field', first2, pickPatch(draft2, first2, fresh1, { note: 'x' })],
+    ['the pilot on turn picks with the time as text', first2, pickPatch(draft2, first2, fresh1, { at: 'adesso' })],
+    ['the pilot on turn picks without updating pickedDeckIds', first2, { picks: pickPatch(draft2, first2, fresh1).picks }],
+    ['the pilot on turn picks twice (also for the next pilot)', first2, twice],
+    ['the pilot on turn picks and rewrites the draft order', first2, { ...pickPatch(draft2, first2, fresh1), draftOrder: [...order2].reverse() }],
+  ];
+  for (const [name, who, patch] of pickDenials) {
+    await expectDenied(name, async () => {
+      env.as(env.nameOf(who));
+      await db.updateDoc(P.gp(lid, 2), patch);
+    });
+  }
+  await step('ALLOW organizer puts the GP back to development directly, the draft order kept (organizers are trusted)', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.gp(lid, 2), { status: 'development' });
+  });
+  await expectDenied('the pilot on turn picks while the GP is not in draft', async () => {
+    env.as(env.nameOf(first2));
+    await db.updateDoc(P.gp(lid, 2), pickPatch(draft2, first2, fresh1));
+  });
+  await step('ALLOW organizer puts the GP back in draft directly', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.gp(lid, 2), { status: 'draft' });
+  });
+  await step('ALLOW the pilot on turn picks directly, in the makePick shape', async () => {
+    env.as(env.nameOf(first2));
+    await db.updateDoc(P.gp(lid, 2), pickPatch(draft2, first2, fresh1));
+  });
+  await expectDenied('the next pilot picks the deck just picked', async () => {
+    env.as(env.nameOf(second2));
+    await db.updateDoc(P.gp(lid, 2), pickPatch(await env.raw(P.gp(lid, 2)), second2, fresh1));
+  });
+  await expectApiError('a pick out of turn', 'failed-precondition', async () => {
+    env.as(env.nameOf(last2));
+    await api.makePick(lid, 2, fresh2);
+  }, (e) => assert(/turno/.test(e.message), e.message));
+  await expectApiError('a pick of the deck the pilot drove in GP 1 while other decks are free', 'failed-precondition', async () => {
+    env.as(env.nameOf(second2));
+    await api.makePick(lid, 2, draft2.driven[second2][0]);
+  });
+  await expectApiError('a player picks for another pilot', 'permission-denied', async () => {
+    env.as(env.nameOf(last2));
+    await api.makePick(lid, 2, fresh2, { pid: second2 });
+  });
+  await step('organizer picks for the pilot on turn; an undo of another pick is refused, the right one undoes it; the pilot picks again (API)', async () => {
+    env.as('Anna');
+    const pick = await api.makePick(lid, 2, fresh2, { pid: second2 });
+    assert(pick.pid === second2 && pick.by === anna && pick.deckId === fresh2, JSON.stringify(pick));
+    let refused = null;
+    await api.undoLastPick(lid, 2, { expect: { count: 2, pid: first2, deckId: fresh1 } }).catch((e) => (refused = e.code));
+    assert(refused === 'failed-precondition', `undo of a changed pick: ${refused}`);
+    const undone = await api.undoLastPick(lid, 2, { expect: { count: 2, pid: second2, deckId: fresh2 } });
+    assert(undone.pid === second2 && (await env.raw(P.gp(lid, 2))).picks.length === 1, 'undo');
+    env.as(env.nameOf(second2));
+    await api.makePick(lid, 2, fresh2);
+  });
+  await expectApiError('a player undoes a pick', 'permission-denied', async () => {
+    env.as(env.nameOf(second2));
+    await api.undoLastPick(lid, 2);
+  });
+  await expectDenied('a player removes the last pick directly', async () => {
+    env.as(env.nameOf(second2));
+    const gp = await env.raw(P.gp(lid, 2));
+    await db.updateDoc(P.gp(lid, 2), { picks: gp.picks.slice(0, -1), pickedDeckIds: gp.pickedDeckIds.slice(0, -1) });
+  });
+  await step('the next three pilots pick their first allowed deck (API)', async () => {
+    for (const pid of order2.slice(2, 5)) {
+      env.as(env.nameOf(pid));
+      await api.makePick(lid, 2, allowedDecks(await env.raw(P.gp(lid, 2)), pid).decks[0]);
+    }
+  });
+  // The last pilot: once every deck still free is one they drove, they may drive one of them again.
+  await step('ALLOW organizer records every free deck as driven by the last pilot, directly', async () => {
+    env.as('Anna');
+    const gp = await env.raw(P.gp(lid, 2));
+    const free = gp.draftDecks.filter((id) => !gp.pickedDeckIds.includes(id));
+    assert(free.length === 3, `${free.length} free decks`);
+    await db.updateDoc(P.gp(lid, 2), { driven: { ...gp.driven, [last2]: free } });
+  });
+  await expectDenied('the last pilot, who drove every free deck, picks a deck already picked', async () => {
+    env.as(env.nameOf(last2));
+    const gp = await env.raw(P.gp(lid, 2));
+    await db.updateDoc(P.gp(lid, 2), pickPatch(gp, last2, gp.pickedDeckIds[0]));
+  });
+  await step('the last pilot, who drove every free deck, picks one of them again (API)', async () => {
+    env.as(env.nameOf(last2));
+    const { decks, repeat } = allowedDecks(await env.raw(P.gp(lid, 2)), last2);
+    assert(repeat && decks.length === 3, `repeat ${repeat}, ${decks.length} decks`);
+    const pick = await api.makePick(lid, 2, decks[0]);
+    assert(pick.pid === last2 && pick.deckId === decks[0], JSON.stringify(pick));
+  });
+  await expectDenied('a pick once every pilot has picked', async () => {
+    env.as(env.nameOf(last2));
+    const gp = await env.raw(P.gp(lid, 2));
+    await db.updateDoc(P.gp(lid, 2), pickPatch(gp, last2, gp.draftDecks.find((id) => !gp.pickedDeckIds.includes(id))));
+  });
+
+  // ---------------------------------------------------------------- GP 2 race: Swiss rounds
+  let matches = [];
+  await step('organizer starts the GP 2 race: round 1 (3 matches, no bye) in one batch, then the GP (API)', async () => {
+    env.as('Anna');
+    const revealed = env.revealAt(lid, 2);
+    const from = db.stats.requests.length;
+    const first = await api.startRace(lid, 2);
+    assert(first.round === 1 && first.matches.length === 3 && first.bye === null, JSON.stringify(first));
+    checkRaceRequests(env.requestsSince(from), lid, 2, 3);
+    await checkRaceState(lid, 2);
+    assert(env.revealAt(lid, 2) === revealed, 'a past reveal time was rewritten');
+    matches = first.matches;
+  });
+  if (matches.length !== 3) {
+    finish(env);
+    return;
+  }
+  // The attacked matches are between players who are not organizers (Anna's own writes are organizer writes):
+  // mA and mB in round 1 (no player in common), mC and mD in round 2 (mD's p1, `absentee`, leaves the GP).
+  const [mA, mB] = matches.filter((m) => m.p1 !== anna && m.p2 !== anna);
+  let [mC, mD, absentee] = [];
+  const outsider = mB.p1;
   const reportPatch = (match, pid, score, extra = {}) => {
     const at = env.now();
     const reports = { ...match.reports, [pid]: { g1: score.g1, g2: score.g2, at, by: pid } };
     return { reports, g1: score.g1, g2: score.g2, status: 'reported', confirmedAt: null, updatedAt: at, updatedBy: pid, ...extra };
   };
-  await step('the GP 2 race has two matches between players with an account', async () => {
-    assert(mA && mB, `${humanMatches.length} matches between players with an account`);
+  const p1Name = env.nameOf(mA.p1);
+  await expectDenied('a player reports a match he does not play', async () => {
+    env.as(env.nameOf(outsider));
+    await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, outsider, { g1: 2, g2: 0 }));
   });
-  if (mA) {
-    const p1Name = env.nameOf(mA.p1);
-    await expectDenied('a player reports a match he does not play', async () => {
-      env.as(env.nameOf(outsider));
-      await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, outsider, { g1: 2, g2: 0 }));
+  await expectDenied('a player writes the report of his opponent', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p2, { g1: 2, g2: 0 }), updatedBy: mA.p1 });
+  });
+  await expectDenied('a player writes his report and a matching one for the opponent (fake confirmation)', async () => {
+    env.as(p1Name);
+    const at = env.now();
+    const p = reportPatch(mA, mA.p1, { g1: 2, g2: 0 }, { status: 'confirmed', confirmedAt: at });
+    p.reports[mA.p2] = { g1: 2, g2: 0, at, by: mA.p2 };
+    await db.updateDoc(P.match(lid, mA.id), p);
+  });
+  await expectDenied('a player confirms his own report alone', async () => {
+    env.as(p1Name);
+    const at = env.now();
+    await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, mA.p1, { g1: 2, g2: 0 }, { status: 'confirmed', confirmedAt: at }));
+  });
+  await expectDenied('a player sets the organizer result', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), {
+      ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }),
+      adminResult: { g1: 2, g2: 0, at: env.now(), by: mA.p1 },
     });
-    await expectDenied('a player writes the report of his opponent', async () => {
-      env.as(p1Name);
-      await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p2, { g1: 2, g2: 0 }), updatedBy: mA.p1 });
-    });
-    await expectDenied('a player writes his report and a matching one for the opponent (fake confirmation)', async () => {
-      env.as(p1Name);
-      const at = env.now();
-      const p = reportPatch(mA, mA.p1, { g1: 2, g2: 0 }, { status: 'confirmed', confirmedAt: at });
-      p.reports[mA.p2] = { g1: 2, g2: 0, at, by: mA.p2 };
-      await db.updateDoc(P.match(lid, mA.id), p);
-    });
-    await expectDenied('a player confirms his own report alone', async () => {
-      env.as(p1Name);
-      const at = env.now();
-      await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, mA.p1, { g1: 2, g2: 0 }, { status: 'confirmed', confirmedAt: at }));
-    });
-    await expectDenied('a player sets the organizer result', async () => {
-      env.as(p1Name);
-      await db.updateDoc(P.match(lid, mA.id), {
-        ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }),
-        adminResult: { g1: 2, g2: 0, at: env.now(), by: mA.p1 },
-      });
-    });
-    await expectDenied('a player swaps the players of his match', async () => {
-      env.as(p1Name);
-      await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), p2: anna });
-    });
-    await expectDenied('a player reports 3-0', async () => {
-      env.as(p1Name);
-      await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, mA.p1, { g1: 3, g2: 0 }));
-    });
-    await expectDenied('a player reports with g1/g2 different from his report', async () => {
-      env.as(p1Name);
-      await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), g1: 0, g2: 2 });
-    });
-    await expectDenied('a player reports as somebody else ("by")', async () => {
-      env.as(p1Name);
-      const p = reportPatch(mA, mA.p1, { g1: 2, g2: 0 });
-      p.reports[mA.p1].by = anna;
-      await db.updateDoc(P.match(lid, mA.id), p);
-    });
-    await expectDenied('a player reports with a forged updatedBy', async () => {
-      env.as(p1Name);
-      await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), updatedBy: anna });
-    });
-    await step('ALLOW a player report written directly in the reportResult shape', async () => {
-      env.as(p1Name);
-      await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, mA.p1, { g1: 2, g2: 0 }));
-    });
-    await step('the opponent disagrees (disputed), then agrees (confirmed), then p1 changes (disputed) (API)', async () => {
-      env.as(env.nameOf(mA.p2));
-      let m = await api.reportResult(lid, mA.id, { g1: 0, g2: 2 });
-      assert(m.status === 'disputed', m.status);
-      m = await api.reportResult(lid, mA.id, { g1: 2, g2: 0 });
-      assert(m.status === 'confirmed', m.status);
-      env.as(p1Name);
-      m = await api.reportResult(lid, mA.id, { g1: 2, g2: 1 });
-      assert(m.status === 'disputed', m.status);
-      env.as(env.nameOf(mA.p2));
-      m = await api.reportResult(lid, mA.id, { g1: 2, g2: 1 });
-      assert(m.status === 'confirmed', m.status);
-      env.as(p1Name);
-      m = await api.reportResult(lid, mA.id, { g1: 2, g2: 1 });
-      assert(m.status === 'confirmed', `re-report of the same score: ${m.status}`);
-    });
-    await expectDenied('a confirmed match: a player turns it back to reported', async () => {
-      env.as(p1Name);
-      const current = await env.raw(P.match(lid, mA.id));
-      await db.updateDoc(P.match(lid, mA.id), reportPatch(current, mA.p1, { g1: 2, g2: 0 }, { status: 'reported' }));
-    });
-  }
-  if (mB) {
-    await step('organizer override: adminSetResult, a later report keeps it, clearResult, reports again (API)', async () => {
-      env.as('Anna');
-      let m = await api.adminSetResult(lid, mB.id, { g1: 2, g2: 1 });
-      assert(m.status === 'confirmed' && m.adminResult, 'admin result');
-      env.as(env.nameOf(mB.p1));
-      m = await api.reportResult(lid, mB.id, { g1: 0, g2: 2 });
-      assert(m.status === 'confirmed' && m.g1 === 2 && m.g2 === 1, JSON.stringify(m));
-      env.as('Anna');
-      m = await api.clearResult(lid, mB.id);
-      assert(m.status === 'pending', m.status);
-      env.as(env.nameOf(mB.p1));
-      await api.reportResult(lid, mB.id, { g1: 1, g2: 2 });
-      env.as(env.nameOf(mB.p2));
-      m = await api.reportResult(lid, mB.id, { g1: 1, g2: 2 });
-      assert(m.status === 'confirmed', m.status);
-    });
-    await expectDenied('a player clears the organizer result', async () => {
-      env.as(env.nameOf(mB.p1));
-      const at = env.now();
-      await db.updateDoc(P.match(lid, mB.id), {
-        g1: null,
-        g2: null,
-        status: 'pending',
-        reports: {},
-        adminResult: null,
-        confirmedAt: null,
-        updatedAt: at,
-        updatedBy: mB.p1,
-      });
-    });
-  }
-  await step('Olga joins during the GP 2 race: pilot from GP 3; organizer withdraws her (API)', async () => {
-    const olga = env.as('Olga');
-    await api.joinLeague(lid, code, { displayName: 'Olga', isConstructor: true });
-    const p = await env.raw(P.participant(lid, olga));
-    assert(p.joinedGp === 3 && p.isConstructor === false, JSON.stringify(p));
+  });
+  await expectDenied('a player swaps the players of his match', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), p2: anna });
+  });
+  await expectDenied('a player changes the decks of his match', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), d1: mA.d2, d2: mA.d1 });
+  });
+  await expectDenied('a player reports and marks his opponent absent (forfeit)', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), forfeit: [mA.p2] });
+  });
+  await expectDenied('a player reports 3-0', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, mA.p1, { g1: 3, g2: 0 }));
+  });
+  await expectDenied('a player reports with g1/g2 different from his report', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), g1: 0, g2: 2 });
+  });
+  await expectDenied('a player reports as somebody else ("by")', async () => {
+    env.as(p1Name);
+    const p = reportPatch(mA, mA.p1, { g1: 2, g2: 0 });
+    p.reports[mA.p1].by = anna;
+    await db.updateDoc(P.match(lid, mA.id), p);
+  });
+  await expectDenied('a player reports with a forged updatedBy', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), { ...reportPatch(mA, mA.p1, { g1: 2, g2: 0 }), updatedBy: anna });
+  });
+  await step('ALLOW a player report written directly in the reportResult shape', async () => {
+    env.as(p1Name);
+    await db.updateDoc(P.match(lid, mA.id), reportPatch(mA, mA.p1, { g1: 2, g2: 0 }));
+  });
+  await step('the opponent disagrees (disputed), then agrees (confirmed), then p1 changes (disputed) (API)', async () => {
+    env.as(env.nameOf(mA.p2));
+    let m = await api.reportResult(lid, mA.id, { g1: 0, g2: 2 });
+    assert(m.status === 'disputed', m.status);
+    m = await api.reportResult(lid, mA.id, { g1: 2, g2: 0 });
+    assert(m.status === 'confirmed', m.status);
+    env.as(p1Name);
+    m = await api.reportResult(lid, mA.id, { g1: 2, g2: 1 });
+    assert(m.status === 'disputed', m.status);
+    env.as(env.nameOf(mA.p2));
+    m = await api.reportResult(lid, mA.id, { g1: 2, g2: 1 });
+    assert(m.status === 'confirmed', m.status);
+    env.as(p1Name);
+    m = await api.reportResult(lid, mA.id, { g1: 2, g2: 1 });
+    assert(m.status === 'confirmed', `re-report of the same score: ${m.status}`);
+  });
+  await expectDenied('a confirmed match: a player turns it back to reported', async () => {
+    env.as(p1Name);
+    const current = await env.raw(P.match(lid, mA.id));
+    await db.updateDoc(P.match(lid, mA.id), reportPatch(current, mA.p1, { g1: 2, g2: 0 }, { status: 'reported' }));
+  });
+  await step('organizer override: adminSetResult, a later report keeps it, clearResult, reports again (API)', async () => {
     env.as('Anna');
-    await api.updateParticipant(lid, olga, { active: false });
+    let m = await api.adminSetResult(lid, mB.id, { g1: 2, g2: 1 });
+    assert(m.status === 'confirmed' && m.adminResult && m.forfeit === null, 'admin result');
+    env.as(env.nameOf(mB.p1));
+    m = await api.reportResult(lid, mB.id, { g1: 0, g2: 2 });
+    assert(m.status === 'confirmed' && m.g1 === 2 && m.g2 === 1, JSON.stringify(m));
+    env.as('Anna');
+    m = await api.clearResult(lid, mB.id);
+    assert(m.status === 'pending' && m.forfeit === null, m.status);
+    env.as(env.nameOf(mB.p1));
+    await api.reportResult(lid, mB.id, { g1: 1, g2: 2 });
+    env.as(env.nameOf(mB.p2));
+    m = await api.reportResult(lid, mB.id, { g1: 1, g2: 2 });
+    assert(m.status === 'confirmed', m.status);
   });
-  await expectDenied('self-join during the race claiming the current GP', async () => {
-    env.as('Nico');
-    await joinBatch({ joinedGp: 2 });
+  await step('organizer confirms the same result with adminSetResult (API)', async () => {
+    env.as('Anna');
+    const m = await api.adminSetResult(lid, mB.id, { g1: 1, g2: 2 });
+    assert(m.adminResult && m.adminResult.g1 === 1 && m.status === 'confirmed', JSON.stringify(m));
   });
+  await expectDenied('a player clears the organizer result', async () => {
+    env.as(env.nameOf(mB.p1));
+    const at = env.now();
+    await db.updateDoc(P.match(lid, mB.id), {
+      g1: null,
+      g2: null,
+      status: 'pending',
+      reports: {},
+      adminResult: null,
+      forfeit: null,
+      confirmedAt: null,
+      updatedAt: at,
+      updatedBy: mB.p1,
+    });
+  });
+
+  // ---------------------------------------------------------------- round 2
+  const settled = (m) => forfeitOf(m).length > 0 || m.status === 'confirmed';
+  await expectApiError('round 2 paired while a round 1 match is open (err.unfinished lists it)', 'failed-precondition', async () => {
+    env.as('Anna');
+    await api.pairNextRound(lid, 2);
+  }, (e) => {
+    const open = matches.filter((m) => m !== mA && m !== mB).map((m) => m.id);
+    assert(canon(e.unfinished.pending) === canon(open), JSON.stringify(e.unfinished));
+  });
+  await expectApiError('round 2 paired by a player', 'permission-denied', async () => {
+    env.as('Bruno');
+    await api.pairNextRound(lid, 2);
+  });
+  await step('organizer settles the last match of round 1 and pairs round 2: 3 matches, no rematch, then the GP (API)', async () => {
+    env.as('Anna');
+    const last = matches.find((m) => m !== mA && m !== mB);
+    await api.adminSetResult(lid, last.id, { g1: 2, g2: 0 });
+    const from = db.stats.requests.length;
+    const second = await api.pairNextRound(lid, 2);
+    checkRaceRequests(env.requestsSince(from), lid, 2, 3);
+    assert(second.round === 2 && second.matches.length === 3 && second.bye === null && second.rematches === 0, JSON.stringify(second));
+    [mC, mD] = second.matches.filter((m) => m.p1 !== anna && m.p2 !== anna);
+    absentee = mD.p1;
+  });
+  if (!mD) {
+    finish(env);
+    return;
+  }
+
+  // ---------------------------------------------------------------- forfeits ("sconfitta a tavolino")
+  await step('organizer records a forfeit: p2 absent, 2-0 confirmed for p1 (API)', async () => {
+    env.as('Anna');
+    const m = await api.setForfeit(lid, mC.id, [mC.p2]);
+    assert(m.status === 'confirmed' && m.g1 === 2 && m.g2 === 0, JSON.stringify(m));
+    const stored = await env.raw(P.match(lid, mC.id));
+    assert(canon(stored.forfeit) === canon([mC.p2]) && canon(stored.adminResult.forfeit) === canon([mC.p2]), JSON.stringify(stored));
+    assert(stored.adminResult.by === anna, 'adminResult.by');
+  });
+  await expectApiError('a report on a forfeited match (the present player)', 'failed-precondition', async () => {
+    env.as(env.nameOf(mC.p1));
+    await api.reportResult(lid, mC.id, { g1: 2, g2: 0 });
+  });
+  await expectApiError('a report on a forfeited match (the absent player)', 'failed-precondition', async () => {
+    env.as(env.nameOf(mC.p2));
+    await api.reportResult(lid, mC.id, { g1: 0, g2: 2 });
+  });
+  await expectDenied('the absent player reports on his forfeited match', async () => {
+    env.as(env.nameOf(mC.p2));
+    const current = await env.raw(P.match(lid, mC.id));
+    await db.updateDoc(P.match(lid, mC.id), reportPatch(current, mC.p2, { g1: 2, g2: 1 }));
+  });
+  await expectDenied('the absent player removes the forfeit and reports', async () => {
+    env.as(env.nameOf(mC.p2));
+    const current = await env.raw(P.match(lid, mC.id));
+    await db.updateDoc(P.match(lid, mC.id), { ...reportPatch(current, mC.p2, { g1: 2, g2: 1 }), forfeit: null, adminResult: null });
+  });
+  await expectDenied('the present player rewrites the forfeit as a double forfeit', async () => {
+    env.as(env.nameOf(mC.p1));
+    await db.updateDoc(P.match(lid, mC.id), { forfeit: [mC.p1, mC.p2], g1: 0, g2: 0 });
+  });
+  // The previous app knows nothing of forfeits: its adminSetResult and clearResult leave `forfeit` in place (a
+  // played result, or a pending match, still marked as a forfeit).
+  await expectDenied("the previous app's adminSetResult on a forfeited match (the forfeit left in place)", async () => {
+    env.as('Anna');
+    const at = env.now();
+    await db.updateDoc(P.match(lid, mC.id), {
+      g1: 2,
+      g2: 1,
+      status: 'confirmed',
+      adminResult: { g1: 2, g2: 1, at, by: anna },
+      confirmedAt: at,
+      updatedAt: at,
+      updatedBy: anna,
+    });
+  });
+  await expectDenied("the previous app's clearResult on a forfeited match (the forfeit left in place)", async () => {
+    env.as('Anna');
+    const at = env.now();
+    await db.updateDoc(P.match(lid, mC.id), {
+      g1: null,
+      g2: null,
+      status: 'pending',
+      reports: {},
+      adminResult: null,
+      confirmedAt: null,
+      updatedAt: at,
+      updatedBy: anna,
+    });
+  });
+  await step('double forfeit, then adminSetResult replaces it, clearResult, a forfeit again (API)', async () => {
+    env.as('Anna');
+    let m = await api.setForfeit(lid, mC.id, [mC.p2, mC.p1]);
+    assert(m.g1 === 0 && m.g2 === 0 && canon(m.forfeit) === canon([mC.p1, mC.p2]), JSON.stringify(m));
+    m = await api.adminSetResult(lid, mC.id, { g1: 2, g2: 1 });
+    assert(m.forfeit === null && (await env.raw(P.match(lid, mC.id))).forfeit === null, 'forfeit kept');
+    m = await api.clearResult(lid, mC.id);
+    assert(m.status === 'pending' && m.forfeit === null && m.adminResult === null, JSON.stringify(m));
+    m = await api.setForfeit(lid, mC.id, mC.p1);
+    assert(m.g1 === 0 && m.g2 === 2 && canon(m.forfeit) === canon([mC.p1]), JSON.stringify(m));
+  });
+  await expectApiError('a forfeit of a pilot who does not play the match', 'invalid-argument', async () => {
+    env.as('Anna');
+    await api.setForfeit(lid, mD.id, [mallory]);
+  });
+  await expectApiError('a player records a forfeit', 'permission-denied', async () => {
+    env.as(env.nameOf(mD.p1));
+    await api.setForfeit(lid, mD.id, [mD.p2]);
+  });
+  await expectDenied('organizer forfeit naming someone outside the match', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.match(lid, mD.id), { forfeit: [mallory] });
+  });
+  await expectDenied('organizer forfeit with nobody', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.match(lid, mD.id), { forfeit: [] });
+  });
+  await expectDenied('organizer forfeit with three entries', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.match(lid, mD.id), { forfeit: [mD.p1, mD.p2, mD.p1] });
+  });
+  await expectDenied('organizer changes the decks of a match', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.match(lid, mD.id), { d1: mD.d2, d2: mD.d1 });
+  });
+  await expectDenied('organizer changes a player of a match', async () => {
+    env.as('Anna');
+    await db.updateDoc(P.match(lid, mD.id), { p2: mallory });
+  });
+  await step('ALLOW organizer writes a forfeit directly, without adminResult (organizers are trusted)', async () => {
+    env.as('Anna');
+    const at = env.now();
+    await db.updateDoc(P.match(lid, mD.id), {
+      forfeit: [mD.p2],
+      g1: 2,
+      g2: 0,
+      status: 'confirmed',
+      confirmedAt: at,
+      updatedAt: at,
+      updatedBy: anna,
+    });
+  });
+  await expectDenied('a player reports on a forfeit written without adminResult', async () => {
+    env.as(env.nameOf(mD.p1));
+    const current = await env.raw(P.match(lid, mD.id));
+    assert(current.adminResult === null && forfeitOf(current).length === 1, JSON.stringify(current));
+    await db.updateDoc(P.match(lid, mD.id), reportPatch(current, mD.p1, { g1: 2, g2: 0 }));
+  });
+  await step('organizer clears that forfeit (API)', async () => {
+    env.as('Anna');
+    const m = await api.clearResult(lid, mD.id);
+    assert(m.status === 'pending' && m.forfeit === null, JSON.stringify(m));
+  });
+
+  // ---------------------------------------------------------------- absences ("Segna assente")
+  await step('markAbsent: the open matches of the pilot become forfeits (the one lost by the opponent a double forfeit), the pilot joins gp.absent (API, one transaction)', async () => {
+    env.as('Anna');
+    const x = absentee;
+    const y = mD.p1 === x ? mD.p2 : mD.p1;
+    await api.setForfeit(lid, mD.id, [y]);
+    const own = (await gpMatches(lid, 2)).filter((m) => m.p1 === x || m.p2 === x);
+    const expected = own.filter((m) => {
+      const absent = forfeitOf(m);
+      if (absent.includes(x)) return false;
+      return absent.length > 0 || m.status === 'pending';
+    });
+    assert(expected.length === 1 && expected[0].id === mD.id, `matches to forfeit: ${expected.map((m) => m.id)}`);
+    const from = db.stats.requests.length;
+    const updated = await api.markAbsent(lid, 2, x);
+    const reqs = env.requestsSince(from);
+    assert(updated.length === 1, `${updated.length} matches updated`);
+    assert(reqs.length === 1 && reqs[0].ops.length === 2, `requests: ${reqs.map((r) => r.ops.length).join(', ')}`);
+    const stored = await env.raw(P.match(lid, mD.id));
+    assert(canon([...forfeitOf(stored)].sort()) === canon([mD.p1, mD.p2].sort()) && stored.status === 'confirmed', JSON.stringify(stored));
+    assert(canon((await env.raw(P.gp(lid, 2))).absent) === canon([x]), 'gp.absent');
+    assert((await api.markAbsent(lid, 2, x)).length === 0, 'marking the pilot absent again changed something');
+  });
+  await expectApiError('a player marks a pilot absent', 'permission-denied', async () => {
+    env.as('Bruno');
+    await api.markAbsent(lid, 2, carla);
+  });
+  await expectApiError('a pilot who does not race the GP marked absent', 'invalid-argument', async () => {
+    env.as('Anna');
+    await api.markAbsent(lid, 2, mallory);
+  });
+
+  await expectDenied('a player takes themselves off the absent pilots', async () => {
+    env.as(env.nameOf(absentee));
+    await db.updateDoc(P.gp(lid, 2), { absent: [] });
+  });
+  await expectDenied('a player writes the bye of a round', async () => {
+    env.as(env.nameOf(absentee));
+    await db.updateDoc(P.gp(lid, 2), { byes: { 3: absentee } });
+  });
+  await step('markPresent: the pilot leaves gp.absent, the forfeits stay; then marked absent again (API)', async () => {
+    env.as('Anna');
+    await api.markPresent(lid, 2, absentee);
+    assert(canon((await env.raw(P.gp(lid, 2))).absent) === '[]', 'still absent');
+    assert(forfeitOf(await env.raw(P.match(lid, mD.id))).length === 2, 'the double forfeit is gone');
+    assert((await api.markAbsent(lid, 2, absentee)).length === 0, 'a match forfeited again');
+    assert(canon((await env.raw(P.gp(lid, 2))).absent) === canon([absentee]), 'not absent');
+  });
+  await step('round 3 without the absent pilot: 2 matches and a bye (gp.byes); paired again while untouched (API)', async () => {
+    env.as('Anna');
+    const open = (await gpMatches(lid, 2)).filter((m) => !settled(m));
+    assert(open.length === 1 && open[0].round === 2, `open matches: ${open.map((m) => m.id)}`);
+    await api.adminSetResult(lid, open[0].id, { g1: 1, g2: 2 });
+    let from = db.stats.requests.length;
+    const third = await api.pairNextRound(lid, 2);
+    checkRaceRequests(env.requestsSince(from), lid, 2, 2);
+    const seated = third.matches.flatMap((m) => [m.p1, m.p2]);
+    assert(third.round === 3 && third.matches.length === 2 && third.bye && third.bye !== absentee && !seated.includes(absentee), JSON.stringify(third));
+    assert((await env.raw(P.gp(lid, 2))).byes['3'] === third.bye, 'gp.byes');
+    from = db.stats.requests.length;
+    const again = await api.pairNextRound(lid, 2, { redo: true });
+    checkRaceRequests(env.requestsSince(from), lid, 2, 2, 2);
+    assert(again.round === 3 && (await env.raw(P.gp(lid, 2))).byes['3'] === again.bye, JSON.stringify(again));
+    matches = await gpMatches(lid, 2);
+    assert(matches.length === 8, `${matches.length} matches in GP 2`);
+  });
+
+  // ---------------------------------------------------------------- matches during the race
   await step('organizer renames a player deck after the reveal (API)', async () => {
     env.as('Anna');
     await api.saveDeckMeta(lid, { ownerId: bruno, slot: 2, name: 'Rinominato da Anna' });
   });
+  const strayMatch = (extra = {}) =>
+    newMatchData({ gp: 9, round: 1, table: 'Z', p1: carla, p2: bruno, d1: allDecks[0], d2: allDecks[2] }, extra);
   await expectDenied('a player creates a match', async () => {
     env.as('Carla');
-    await db.setDoc(P.match(lid, 'g2-r9-A'), {
-      gp: 2, round: 9, table: 'A', p1: carla, p2: bruno, g1: null, g2: null, status: 'pending', reports: {},
-      adminResult: null, confirmedAt: null, updatedAt: null, updatedBy: null,
-    });
+    await db.setDoc(P.match(lid, 'g9-r1-Z'), strayMatch());
+  });
+  await expectDenied('organizer creates a match without the deck of p1', async () => {
+    env.as('Anna');
+    await db.setDoc(P.match(lid, 'g9-r1-Z'), strayMatch({ d1: null }));
+  });
+  await expectDenied('organizer creates a match without the deck of p2', async () => {
+    env.as('Anna');
+    await db.setDoc(P.match(lid, 'g9-r1-Z'), strayMatch({ d2: null }));
+  });
+  await expectDenied('organizer creates a match already forfeited', async () => {
+    env.as('Anna');
+    await db.setDoc(P.match(lid, 'g9-r1-Z'), strayMatch({ forfeit: [carla] }));
+  });
+  await expectDenied('organizer creates a match with an extra field', async () => {
+    env.as('Anna');
+    await db.setDoc(P.match(lid, 'g9-r1-Z'), strayMatch({ note: 'x' }));
+  });
+  await expectDenied("organizer creates a match in the previous app's shape (no decks, no forfeit)", async () => {
+    env.as('Anna');
+    const { d1, d2, forfeit, ...old } = strayMatch();
+    await db.setDoc(P.match(lid, 'g9-r1-Z'), old);
   });
   await expectDenied('a player deletes a match', async () => {
     env.as('Carla');
     await db.deleteDoc(P.match(lid, matches[0].id));
   });
-  await expectDenied('a player picks during the race', async () => {
-    env.as('Carla');
-    const gp = await env.raw(P.gp(lid, 2));
-    await db.updateDoc(P.gp(lid, 2), {
-      picks: [...gp.picks, { pid: carla, deckId: allDecks[0], at: env.now(), by: carla }],
-      pickedDeckIds: [...gp.pickedDeckIds, allDecks[0]],
-    });
-  });
-  await expectDenied('a player adds a tiebreak', async () => {
-    env.as('Carla');
-    const tiebreak = { pids: [bruno, carla].sort(), order: [carla, bruno], note: '', by: carla, at: env.now() };
-    await db.updateDoc(P.gp(lid, 2), { tiebreaks: [tiebreak] });
-  });
-  await expectDenied('a player removes a penalty / adds one', async () => {
+  await expectDenied('a player writes a penalty', async () => {
     env.as('Carla');
     await db.updateDoc(P.gp(lid, 2), { penalties: [{ pid: bruno, reason: 'x', by: carla, at: env.now() }] });
   });
-  await step('every remaining GP 2 result reported by both players (organizer for the managed pilot)', async () => {
+
+  // ---------------------------------------------------------------- GP 2 results and completion
+  await expectApiError('completeGp while matches are open (err.unfinished lists them)', 'failed-precondition', async () => {
+    env.as('Anna');
+    await api.completeGp(lid, 2);
+  }, (e) => {
+    const open = matches.map((m) => m.id).filter((id) => !settled(db.typedDoc(P.match(lid, id))));
+    const listed = [...e.unfinished.pending, ...e.unfinished.reported, ...e.unfinished.disputed].sort();
+    assert(open.length > 0 && canon(listed) === canon(open.sort()), `${listed} instead of ${open}`);
+  });
+  await step('every remaining GP 2 result reported by both players (the organizer once on behalf of p1)', async () => {
+    let onBehalf = false;
     for (const [i, m] of matches.entries()) {
       const current = await env.raw(P.match(lid, m.id));
-      if (current.status === 'confirmed') continue;
+      if (settled(current)) continue;
       const score = i % 2 === 0 ? { g1: 2, g2: 0 } : { g1: 1, g2: 2 };
-      for (const pid of [m.p1, m.p2]) {
-        if (pid === ugo) {
-          env.as('Anna');
-          await api.reportResult(lid, m.id, score, { asPid: ugo });
-        } else {
-          env.as(env.nameOf(pid));
-          await api.reportResult(lid, m.id, score);
-        }
+      if (!onBehalf) {
+        onBehalf = true;
+        env.as('Anna');
+        await api.reportResult(lid, m.id, score, { asPid: m.p1 });
+      } else {
+        env.as(env.nameOf(m.p1));
+        await api.reportResult(lid, m.id, score);
       }
+      env.as(env.nameOf(m.p2));
+      const r = await api.reportResult(lid, m.id, score);
+      assert(r.status === 'confirmed', `${m.id}: ${r.status}`);
     }
+    assert(onBehalf, 'no open match left');
   });
-  await step('tiebreak set and removed, penalty added, removed and added again (API)', async () => {
+  await expectApiError('round 3 paired again once its matches have results', 'failed-precondition', async () => {
     env.as('Anna');
-    await api.setTiebreak(lid, 2, { pids: [bruno, carla], order: [carla, bruno], note: 'prova' });
-    await api.setTiebreak(lid, 2, { pids: [bruno, carla], order: null });
+    await api.pairNextRound(lid, 2, { redo: true });
+  });
+  await expectApiError('a fourth round in a GP of 3 rounds', 'failed-precondition', async () => {
+    env.as('Anna');
+    await api.pairNextRound(lid, 2);
+  });
+  await step('penalty added, removed and added again (API)', async () => {
+    env.as('Anna');
     await api.addPenalty(lid, 2, { pid: dario, reason: 'Accordo sul risultato' });
     await api.removePenalty(lid, 2, dario);
     await api.addPenalty(lid, 2, { pid: dario, reason: 'Accordo sul risultato' });
   });
-
-  async function completeWithTiebreaks(l, n, force) {
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      try {
-        return await api.completeGp(l, n, { force });
-      } catch (e) {
-        if (e.code !== 'failed-precondition' || !e.standings || e.standings.pendingTiebreaks.length === 0) throw e;
-        for (const t of e.standings.pendingTiebreaks) {
-          await api.setTiebreak(l, n, { pids: t.pids, order: [...t.pids], note: 'game secco' });
-        }
-      }
-    }
-    throw new Error('could not complete the GP');
-  }
-
-  await step('completeGp 2 (tiebreaks as needed), then reopenGp 2 (API)', async () => {
+  await step('completeGp 2 (GP 3 created as newGpDoc), then reopenGp 2 (API)', async () => {
     env.as('Anna');
-    await completeWithTiebreaks(lid, 2, false);
+    const final = await api.completeGp(lid, 2);
+    // Teams whose decks race GP 2 (with 6 pilots and 8 decks both decks of a team may sit a GP out).
+    const decks2 = Object.values((await env.raw(P.gp(lid, 2))).deckByPilot);
+    const teams2 = new Set(decks2.map((id) => id.slice(0, id.lastIndexOf('_'))));
+    assert(final.matchPoints.join() === '3,2,1,0' && final.pilots.length === 6, JSON.stringify(final));
+    assert(final.decks.length === 6 && final.teams.length === teams2.size, `${final.teams.length} teams, ${teams2.size} racing`);
     assert((await env.raw(P.league(lid))).currentGp === 3, 'currentGp 3');
+    assert(keysOf(await env.raw(P.gp(lid, 3))) === keysOf(newGpDoc(3)), 'GP 3 shape');
     await api.reopenGp(lid, 2);
     assert((await env.raw(P.league(lid))).currentGp === 2, 'reopened');
+  });
+  await expectDenied("the previous app's completeGp of the reopened GP 2 (final { pointsTable, rows }; GP 3 exists)", async () => {
+    env.as('Anna');
+    const gp = await env.raw(P.gp(lid, 2));
+    const pointsTable = [10, 6, 3, 1, 0, 0];
+    const rows = gp.pilots.map((pid, i) => {
+      const deckId = typeof gp.deckByPilot[pid] === 'string' ? gp.deckByPilot[pid] : null;
+      const deckOwnerId = deckId ? deckId.slice(0, deckId.lastIndexOf('_')) : null;
+      const record = { matchWins: 0, matchLosses: 0, gameWins: 0, gameLosses: 0 };
+      return { pid, position: i + 1, points: pointsTable[i] ?? 0, deckId, deckOwnerId, ...record };
+    });
+    await db.batch([
+      { type: 'update', path: P.gp(lid, 2), data: { status: 'completed', final: { pointsTable, rows }, completedAt: SERVER_TIME } },
+      { type: 'update', path: P.league(lid), data: { currentGp: 3 } },
+    ]);
   });
   await expectDenied('owner writes a GP 3 list while GP 2 is reopened (GP 3 in development)', async () => {
     env.as('Dario');
     await db.setDoc(P.decklist(lid, `${dario}_2`, 3), await listData(`${dario}_2`, dario, 3, dario, DECKS[7]));
   });
-  await step('completeGp 2 again, forced (API)', async () => {
+  await step('completeGp 2 again (API)', async () => {
     env.as('Anna');
-    await completeWithTiebreaks(lid, 2, true);
+    await api.completeGp(lid, 2);
     assert((await env.raw(P.gp(lid, 3))).status === 'development', 'GP 3 open');
   });
   await expectDenied('a player reports after the GP is completed', async () => {
-    assert(mA, 'no match between two human players');
     const m = await env.raw(P.match(lid, mA.id));
     env.as(env.nameOf(mA.p1));
     const patch = reportPatch(m, mA.p1, { g1: 2, g2: 1 }, { status: 'confirmed', confirmedAt: m.confirmedAt });
@@ -1590,48 +2043,48 @@ async function main() {
   });
 
   // ---------------------------------------------------------------- GP 3 and GP 4
-  /** The draft of GP n is open: pilots pick (organizer for the managed pilot), race, organizer results, completion. */
-  async function playOpenDraft(n) {
-    const gp = await env.raw(P.gp(lid, n));
-    const prevGp = await env.raw(P.gp(lid, n - 1));
-    for (const pid of gp.draftOrder) {
-      const current = await env.raw(P.gp(lid, n));
-      const prev = previousDeckOf(prevGp, pid);
-      const deckId = allDecks.find((id) => !current.pickedDeckIds.includes(id) && id !== prev);
-      if (humanPlayers.has(pid)) {
-        env.as(env.nameOf(pid));
-        await api.makePick(lid, n, deckId);
-      } else {
-        env.as('Anna');
-        await api.makePick(lid, n, deckId, { pid });
+  /**
+   * Plays GP n: the organizer opens the draft (standings order) and picks for every pilot the first deck allowed,
+   * starts the race (checks its requests), marks `absent` absent, sets every result and pairs the Swiss rounds,
+   * then completes the GP. Returns the time of the startDraft request.
+   */
+  async function playGp(n, absent) {
+    env.as('Anna');
+    let from = db.stats.requests.length;
+    await api.startDraft(lid, n);
+    const drafted = env.requestsSince(from);
+    for (const pid of (await env.raw(P.gp(lid, n))).draftOrder) {
+      await api.makePick(lid, n, allowedDecks(await env.raw(P.gp(lid, n)), pid).decks[0], { pid });
+    }
+    from = db.stats.requests.length;
+    const first = await api.startRace(lid, n);
+    checkRaceRequests(env.requestsSince(from), lid, n, first.matches.length);
+    await checkRaceState(lid, n);
+    if (absent) assert((await api.markAbsent(lid, n, absent)).length === 1, 'markAbsent');
+    for (let round = 1; round <= 3; round++) {
+      if (round > 1) await api.pairNextRound(lid, n);
+      for (const m of await gpMatches(lid, n)) {
+        if (!settled(m)) await api.adminSetResult(lid, m.id, { g1: 2, g2: 1 });
       }
     }
-    env.as('Anna');
-    const from = db.stats.requests.length;
-    const ms = await api.startRace(lid, n);
-    checkRaceRequests(env.requestsSince(from), lid, n, ms.length);
-    for (const m of ms) await api.adminSetResult(lid, m.id, { g1: 2, g2: 1 });
-    await completeWithTiebreaks(lid, n, false);
+    await api.completeGp(lid, n);
+    return drafted[drafted.length - 1].time;
   }
-  await step('GP 3: reveal planned for tomorrow; startDraft publishes the lists now (revealAt = server time, API)', async () => {
+  await step('GP 3: reveal planned for tomorrow; startDraft publishes the lists now (revealAt = server time); played with an absence (API)', async () => {
     env.as('Carla');
     await api.saveDecklist(lid, { deckId: `${carla}_2`, text: changedText(DECKS[5], 3) });
     env.as('Anna');
     const planned = env.now() + DAY;
     await api.setGpSchedule(lid, 3, { revealAt: planned });
     assert(env.revealAt(lid, 3) === planned, 'planned reveal');
-    await api.startDraft(lid, 3);
-    const req = env.lastRequest();
-    assert(req.ops.length === 1 && req.ops[0].path === P.gp(lid, 3), 'startDraft writes the GP');
-    assert(env.revealAt(lid, 3) === req.time, `revealAt ${env.revealAt(lid, 3)}, request time ${req.time}`);
+    const draftedAt = await playGp(3, elena);
+    assert(env.revealAt(lid, 3) === draftedAt, `revealAt ${env.revealAt(lid, 3)}, request time ${draftedAt}`);
   });
-  await step('GP 3 played (draft by the pilots, race in batches of 4, organizer results)', () => playOpenDraft(3));
   await step('GP 4: startDraft with no reveal time publishes the lists now; GP 4 played, the league is finished (API)', async () => {
     env.as('Anna');
     assert(env.revealAt(lid, 4) === null, 'GP 4 reveal already set');
-    await api.startDraft(lid, 4);
-    assert(env.revealAt(lid, 4) === env.lastRequest().time, 'revealAt is not the request time');
-    await playOpenDraft(4);
+    const draftedAt = await playGp(4, null);
+    assert(env.revealAt(lid, 4) === draftedAt, 'revealAt is not the request time');
     const league = await env.raw(P.league(lid));
     assert(league.status === 'finished' && league.currentGp === 4, JSON.stringify(league));
   });
@@ -1639,7 +2092,7 @@ async function main() {
     env.as('Anna');
     await api.reopenGp(lid, 4);
     assert((await env.raw(P.league(lid))).status === 'active', 'active again');
-    await completeWithTiebreaks(lid, 4, false);
+    await api.completeGp(lid, 4);
     await api.addPenalty(lid, 1, { pid: carla, reason: 'Concessione' });
     await api.removePenalty(lid, 1, carla);
   });
@@ -1685,37 +2138,140 @@ async function main() {
     await api.updateLeague(lid, { adminUids: [anna] });
   });
 
-  // ============================================================================ league 2: pre-season paths
+  // ============================================================================ league 2: before the season
+  // Every constructor of league 2 has an account and is not an organizer, but Max (managed); Zoe (the organizer)
+  // only drives.
   let lid2 = null;
   let code2 = null;
   const zoe = env.as('Zoe');
-  await step('Zoe creates a league without playing, then joins it herself (organizer self path)', async () => {
+  await step('Zoe creates a league without playing, then joins it herself as a pilot (organizer self path)', async () => {
     env.as('Zoe');
     lid2 = await api.createLeague({ name: 'Lega di Zoe', organizerPlays: false });
     code2 = await api.getInviteCode(lid2);
-    await api.joinLeague(lid2, code2, { displayName: 'Zoe', isConstructor: true });
+    await api.joinLeague(lid2, code2, { displayName: 'Zoe', isConstructor: false });
     const p = await env.raw(P.participant(lid2, zoe));
-    assert(p && p.isConstructor && p.joinedGp === 1, JSON.stringify(p));
+    assert(p && p.isConstructor === false && p.joinedGp === 1, JSON.stringify(p));
+  });
+  if (!lid2) {
+    finish(env);
+    return;
+  }
+  const join2 = (options) => joinBatch({ l: lid2, c: code2, joinedGp: 1, ...options });
+  // Self-join before the season, GP 1 in development and not revealed: only the attacked guard refuses each.
+  await expectDenied('self-join with a wrong code', async () => {
+    env.as('Nico');
+    await join2({ c: 'WRONGCODE2' });
+  });
+  await expectDenied('self-join without writing the join request', async () => {
+    env.as('Nico');
+    await join2({ withRequest: false });
+  });
+  await expectDenied('self-join from GP 2 while GP 1 is in development', async () => {
+    env.as('Nico');
+    await join2({ joinedGp: 2 });
+  });
+  await expectDenied('self-join as a managed participant', async () => {
+    env.as('Nico');
+    await join2({ managed: true });
+  });
+  await expectDenied('self-join creating someone else', async () => {
+    env.as('Nico');
+    await join2({ pid: 'someoneElse' });
+  });
+  await expectDenied('self-join with uid of another user', async () => {
+    env.as('Nico');
+    await join2({ uidField: zoe });
+  });
+  await step('Omar with a wrong code: the batch is denied and mapped to the invite message', async () => {
+    const omar = env.as('Omar');
+    let error = null;
+    try {
+      await api.joinLeague(lid2, 'ABCDEFGHJK', { displayName: 'Omar' });
+    } catch (e) {
+      error = e;
+    }
+    assert(error && error.code === 'permission-denied' && /invito/.test(error.message), error && error.message);
+    assert(!(await env.raw(P.participant(lid2, omar))), 'no participant');
+    assert(!(await env.raw(P.joinRequest(lid2, omar))), 'no join request');
+  });
+  await step('ALLOW a user writes only his join request (right code) while registrations are open', async () => {
+    env.as('Nico');
+    await db.setDoc(P.joinRequest(lid2, nico), { code: code2, at: SERVER_TIME });
+  });
+  await step('organizer closes the registrations (API)', async () => {
+    env.as('Zoe');
+    await api.updateLeague(lid2, { registrationOpen: false });
+  });
+  await expectDenied('self-join while registrations are closed (right code)', async () => {
+    env.as('Nico');
+    await join2({});
+  });
+  await expectDenied('participant written alone after registrations closed (join request already there)', async () => {
+    env.as('Nico');
+    await join2({ withRequest: false });
+  });
+  await step('organizer reopens the registrations (API)', async () => {
+    env.as('Zoe');
+    await api.updateLeague(lid2, { registrationOpen: true });
   });
   const yuri = env.as('Yuri');
-  const xena = env.as('Xena');
   const walt = env.as('Walt');
+  const tina = env.as('Tina');
+  const sam = env.as('Sam');
+  const xena = env.as('Xena');
+  const rita = env.as('Rita');
   let max = null;
-  await step('pre-season: settings, managed constructor, joins, role changes (API)', async () => {
-    env.as('Zoe');
-    await api.updateLeague(lid2, { settings: { decksPerConstructor: 3 } });
-    max = await api.addManagedParticipant(lid2, { displayName: 'Max', isConstructor: true });
+  let ugo = null;
+  await step('pre-season: joins (code checked by the rules), managed participants, role changes (API)', async () => {
     env.as('Yuri');
-    await api.joinLeague(lid2, code2, { displayName: 'Yuri', isConstructor: true });
+    await api.joinLeague(lid2, code2.toLowerCase(), { displayName: 'Yuri', isConstructor: true });
+    for (const name of ['Walt', 'Tina', 'Sam', 'Rita']) {
+      env.as(name);
+      await api.joinLeague(lid2, code2, { displayName: name, isConstructor: true });
+    }
     env.as('Xena');
     await api.joinLeague(lid2, code2, { displayName: 'Xena', isConstructor: false });
-    env.as('Walt');
-    await api.joinLeague(lid2, code2, { displayName: 'Walt', isConstructor: true });
     env.as('Zoe');
+    max = await api.addManagedParticipant(lid2, { displayName: 'Max', isConstructor: true });
+    ugo = await api.addManagedParticipant(lid2, { displayName: 'Ugo' });
+    assert(/^m_[A-Za-z0-9]{20}$/.test(max) && /^m_[A-Za-z0-9]{20}$/.test(ugo), `${max} ${ugo}`);
+    await api.updateParticipant(lid2, ugo, { active: false });
+    await api.updateParticipant(lid2, ugo, { active: true, joinedGp: 1, displayName: 'Ugo R.' });
     await api.updateParticipant(lid2, xena, { isConstructor: true });
     await api.updateParticipant(lid2, xena, { isConstructor: false });
+    const p = await env.raw(P.participant(lid2, yuri));
+    assert(p.isConstructor === true && p.joinedGp === 1 && p.managed === false, JSON.stringify(p));
   });
-  // Deck creation before the GP 1 reveal: Walt is a constructor, so only the attacked guard refuses each write.
+  await step("settings over the previous app's settings: a partial patch stores the new shape (API)", async () => {
+    env.as('Zoe');
+    await db.updateDoc(P.league(lid2), { settings: prevSettings() });
+    await api.updateLeague(lid2, { settings: { maxChanges: 4, matchPoints: [4, 2, 1, 0], roundsPerGp: 2 } });
+    const s = (await env.raw(P.league(lid2))).settings;
+    assert(keysOf(s) === keysOf(DEFAULT_SETTINGS), keysOf(s));
+    assert(s.maxChanges === 4 && s.matchPoints.join() === '4,2,1,0' && s.roundsPerGp === 2 && s.decksPerConstructor === 2, JSON.stringify(s));
+  });
+  await expectDenied('organizer writes settings with three match points', async () => {
+    env.as('Zoe');
+    const s = (await env.raw(P.league(lid2))).settings;
+    await db.updateDoc(P.league(lid2), { settings: { ...s, matchPoints: [3, 2, 1] } });
+  });
+  await expectDenied('organizer writes settings with the match points as text', async () => {
+    env.as('Zoe');
+    const s = (await env.raw(P.league(lid2))).settings;
+    await db.updateDoc(P.league(lid2), { settings: { ...s, matchPoints: '3210' } });
+  });
+  await expectDenied('organizer writes settings with no rounds per GP', async () => {
+    env.as('Zoe');
+    const s = (await env.raw(P.league(lid2))).settings;
+    await db.updateDoc(P.league(lid2), { settings: { ...s, roundsPerGp: 0 } });
+  });
+  await expectDenied('organizer writes settings with the rounds per GP as text', async () => {
+    env.as('Zoe');
+    const s = (await env.raw(P.league(lid2))).settings;
+    await db.updateDoc(P.league(lid2), { settings: { ...s, roundsPerGp: '2' } });
+  });
+  // Deck creation before the GP 1 reveal: Walt is a constructor, so only the attacked guard
+  // refuses each write.
   const waltDeck = (extra) => deckData(walt, 1, extra);
   await expectDenied('deck created with receipts already filled', async () => {
     env.as('Walt');
@@ -1737,9 +2293,9 @@ async function main() {
     env.as('Walt');
     await db.setDoc(P.deck(lid2, `${walt}_0`), deckData(walt, 0));
   });
-  await expectDenied('deck created in slot 4 (decksPerConstructor 3)', async () => {
+  await expectDenied('deck created in slot 3 (decksPerConstructor 2)', async () => {
     env.as('Walt');
-    await db.setDoc(P.deck(lid2, `${walt}_4`), deckData(walt, 4));
+    await db.setDoc(P.deck(lid2, `${walt}_3`), deckData(walt, 3));
   });
   await expectDenied('deck created with a Moxfield link on it', async () => {
     env.as('Walt');
@@ -1757,26 +2313,36 @@ async function main() {
     env.as('Nico');
     await db.setDoc(P.deck(lid2, `${nico}_1`), deckData(nico, 1));
   });
-  await step('pre-season decks and lists: owners, organizer for the managed constructor (API)', async () => {
-    env.as('Walt');
-    await api.saveDeckMeta(lid2, { ownerId: walt, slot: 1, name: 'Walt Uno', moxfieldUrl: 'moxfield.com/decks/walt1' });
+  // League 2 decks: Yuri DECKS[0..1], Walt [2..3], Tina [4..5], Sam [6..7]; Max (managed) reuses [0..1].
+  const builders2 = [
+    ['Yuri', yuri],
+    ['Walt', walt],
+    ['Tina', tina],
+    ['Sam', sam],
+  ];
+  const deckOf2 = new Map();
+  for (const [i, [, pid]] of builders2.entries()) {
+    for (const slot of [1, 2]) deckOf2.set(`${pid}_${slot}`, DECKS[i * 2 + slot - 1]);
+  }
+  const ownerName2 = (deckId) => builders2.find(([, pid]) => deckId.startsWith(`${pid}_`))[0];
+  await step('pre-season decks: owners create theirs (a Moxfield link is ignored), the organizer the managed constructor\'s with a hidden list (API)', async () => {
+    for (const [name, pid] of builders2) {
+      env.as(name);
+      for (const slot of [1, 2]) {
+        const args = { ownerId: pid, slot, name: `${name} ${slot}` };
+        if (slot === 1) args.moxfieldUrl = 'moxfield.com/decks/x1';
+        await api.saveDeckMeta(lid2, args);
+      }
+    }
     assert(!('moxfieldUrl' in (await env.raw(P.deck(lid2, `${walt}_1`)))), 'link stored on the new deck');
-    await api.saveDecklist(lid2, { deckId: `${walt}_1`, text: DECKS[0].text, moxfieldUrl: 'moxfield.com/decks/walt1' });
-    env.as('Yuri');
-    for (const slot of [1, 2, 3]) await api.saveDeckMeta(lid2, { ownerId: yuri, slot, name: `Yuri ${slot}` });
-    await api.saveDeckMeta(lid2, { ownerId: yuri, slot: 1, name: 'Yuri Primo' });
-    await api.saveDecklist(lid2, { deckId: `${yuri}_1`, text: DECKS[1].text });
-    await api.saveDecklist(lid2, { deckId: `${yuri}_2`, text: DECKS[2].text });
     env.as('Zoe');
-    await api.saveDeckMeta(lid2, { ownerId: max, slot: 1, name: 'Max Uno' });
-    await api.saveDecklist(lid2, { deckId: `${max}_1`, text: DECKS[3].text });
-    await api.saveDeckMeta(lid2, { ownerId: zoe, slot: 1, name: 'Zoe Uno' });
-    await api.saveDecklist(lid2, { deckId: `${zoe}_1`, text: DECKS[4].text });
+    for (const slot of [1, 2]) await api.saveDeckMeta(lid2, { ownerId: max, slot, name: `Max ${slot}` });
+    await api.saveDecklist(lid2, { deckId: `${max}_1`, text: DECKS[0].text, moxfieldUrl: 'moxfield.com/decks/max1' });
     env.as('Yuri');
     assert((await api.getDecklist(lid2, `${max}_1`, 1)).hidden === true, 'hidden managed list');
-    assert((await api.getDecklist(lid2, `${walt}_1`, 1)).hidden === true, 'hidden list with its link');
     env.as('Zoe');
-    assert(Array.isArray((await api.getDecklist(lid2, `${max}_1`, 1)).main), 'organizer sees what she submitted');
+    const own = await api.getDecklist(lid2, `${max}_1`, 1);
+    assert(Array.isArray(own.main) && own.moxfieldUrl === 'https://moxfield.com/decks/max1', 'organizer sees what she submitted');
   });
   await expectDenied('player renames another constructor deck', async () => {
     env.as('Walt');
@@ -1784,7 +2350,7 @@ async function main() {
   });
   await expectApiError('a deck for a pilot-only participant', 'failed-precondition', async () => {
     env.as('Zoe');
-    await api.saveDeckMeta(lid2, { ownerId: xena, slot: 1, name: 'Xena Uno' });
+    await api.saveDeckMeta(lid2, { ownerId: xena, slot: 1, name: 'Xena 1' });
   });
   await step('organizer turns Yuri into a pilot before the reveal (API)', async () => {
     env.as('Zoe');
@@ -1792,71 +2358,88 @@ async function main() {
   });
   await expectDenied('a former constructor renames his deck', async () => {
     env.as('Yuri');
-    await db.updateDoc(P.deck(lid2, `${yuri}_3`), { name: 'Yuri Terzo' });
+    await db.updateDoc(P.deck(lid2, `${yuri}_2`), { name: 'Yuri Secondo' });
   });
   await expectApiError('a former constructor renames his deck', 'failed-precondition', async () => {
     env.as('Yuri');
-    await api.saveDeckMeta(lid2, { ownerId: yuri, slot: 3, name: 'Yuri Terzo' });
+    await api.saveDeckMeta(lid2, { ownerId: yuri, slot: 2, name: 'Yuri Secondo' });
   });
-  await step('organizer makes Yuri a constructor again; Yuri renames deck 3 before the reveal (API)', async () => {
+  await step('organizer makes Yuri a constructor again; Yuri renames deck 2 before the reveal (API)', async () => {
     env.as('Zoe');
     await api.updateParticipant(lid2, yuri, { isConstructor: true });
     env.as('Yuri');
-    await api.saveDeckMeta(lid2, { ownerId: yuri, slot: 3, name: 'Yuri Terzo' });
+    await api.saveDeckMeta(lid2, { ownerId: yuri, slot: 2, name: 'Yuri Secondo' });
   });
-  await step('GP 1 reveal; a late joiner after the reveal becomes a pilot from GP 1 (API)', async () => {
+
+  // ---------------------------------------------------------------- league 2: GP 1 lists, draft and race
+  // League 2 plays GPs of 2 Swiss rounds with match points 4-2-1-0. `late` gets no GP 1 list: it stays out of the
+  // GP 1 draft (and from GP 2 on only an organizer can deliver its first list).
+  const late = `${sam}_2`;
+  const lateName = 'Sam';
+  await step("organizer withdraws Walt's deck 2 and puts it back in before the season (API)", async () => {
     env.as('Zoe');
-    await api.setGpSchedule(lid2, 1, { revealAt: env.now() + MINUTE });
-    env.tick(2 * MINUTE);
-    const vera = env.as('Vera');
-    await api.joinLeague(lid2, code2, { displayName: 'Vera', isConstructor: true });
-    const p = await env.raw(P.participant(lid2, vera));
-    assert(p.joinedGp === 1 && p.isConstructor === false, JSON.stringify(p));
+    await api.setDeckActive(lid2, `${walt}_2`, false);
+    assert((await env.raw(P.deck(lid2, `${walt}_2`))).active === false, 'not withdrawn');
+    await api.setDeckActive(lid2, `${walt}_2`, true);
   });
-  await expectDenied('self-join as constructor after the GP 1 reveal', async () => {
-    env.as('Nico');
-    await joinBatch({ l: lid2, c: code2, isConstructor: true, joinedGp: 1 });
-  });
-  await expectDenied('owner renames a deck after the GP 1 reveal', async () => {
-    env.as('Yuri');
-    await db.updateDoc(P.deck(lid2, `${yuri}_2`), { name: 'Yuri Nuovo' });
-  });
-  await expectDenied('constructor creates a new deck after the GP 1 reveal', async () => {
+  const listed1 = [...deckOf2.keys()].filter((id) => id !== late);
+  await step('owners deliver the GP 1 lists of their decks but one, one with a Moxfield link (API)', async () => {
+    for (const deckId of listed1) {
+      env.as(ownerName2(deckId));
+      const moxfieldUrl = deckId === listed1[0] ? 'https://www.moxfield.com/decks/first-1' : '';
+      const r = await api.saveDecklist(lid2, { deckId, text: deckOf2.get(deckId).text, moxfieldUrl });
+      assert(r.changes === null, `changes ${r.changes}`);
+    }
     env.as('Walt');
-    await db.setDoc(P.deck(lid2, `${walt}_2`), deckData(walt, 2));
+    assert((await api.getDecklist(lid2, `${tina}_1`, 1)).hidden === true, 'a GP 1 list is visible before the reveal');
   });
-  await expectApiError('constructor creates a new deck after the GP 1 reveal', 'failed-precondition', async () => {
-    env.as('Walt');
-    await api.saveDeckMeta(lid2, { ownerId: walt, slot: 2, name: 'Walt Due' });
-  });
-  await step('organizer adds a late deck after the GP 1 reveal (API)', async () => {
+  await expectApiError('the GP 1 draft with 9 pilots and 8 decks with a list', 'failed-precondition', async () => {
     env.as('Zoe');
-    await api.saveDeckMeta(lid2, { ownerId: walt, slot: 2, name: 'Walt Due' });
-    assert((await env.raw(P.deck(lid2, `${walt}_2`))).name === 'Walt Due', 'late deck');
-  });
-  await step('GP 1 draft of league 2 with an explicit order (5 pilots)', async () => {
+    await api.startDraft(lid2, 1);
+  }, (e) => assert(/Mazzi insufficienti/.test(e.message), e.message));
+  await step('organizer deactivates Rita and Max: 7 pilots for the 8 decks with a list (API)', async () => {
     env.as('Zoe');
-    await api.startDraft(lid2, 1, { order: [yuri, zoe, max, xena, walt] });
+    await api.updateParticipant(lid2, rita, { active: false });
+    await api.updateParticipant(lid2, max, { active: false });
   });
-  await expectDenied('pilot picks a deck without a list', async () => {
-    env.as('Yuri');
+  let order1 = [];
+  await step('organizer starts the GP 1 draft: dice order of the 7 pilots, the 8 decks with a list, the lists published now (API)', async () => {
+    env.as('Zoe');
+    const from = db.stats.requests.length;
+    const r = await api.startDraft(lid2, 1);
+    const reqs = env.requestsSince(from);
     const gp = await env.raw(P.gp(lid2, 1));
-    await db.updateDoc(P.gp(lid2, 1), pickUpdate(gp, { pid: yuri, deckId: `${yuri}_3`, by: yuri }));
+    assert(gp.status === 'draft' && gp.orderMethod === 'dice' && gp.draftOrder.length === 7 && canon(gp.draftOrder) === canon(r.order), JSON.stringify(gp));
+    assert(Object.keys(gp.dice).length === 7, `dice ${JSON.stringify(gp.dice)}`);
+    assert(canon(gp.draftDecks) === canon([...listed1, `${max}_1`].sort()), `draftDecks ${gp.draftDecks}`);
+    assert(Object.values(gp.driven || {}).every((ids) => ids.length === 0), 'decks driven before GP 1');
+    assert(env.revealAt(lid2, 1) === reqs[reqs.length - 1].time, 'revealAt is not the request time');
+    order1 = gp.draftOrder;
   });
-  await step('league 2 draft completed: own deck allowed, organizer picks for the managed pilot', async () => {
-    env.as('Yuri');
-    await api.makePick(lid2, 1, `${yuri}_1`);
-    env.as('Zoe');
-    await api.makePick(lid2, 1, `${zoe}_1`);
-    await api.makePick(lid2, 1, `${max}_1`, { pid: max });
-    env.as('Xena');
-    await api.makePick(lid2, 1, `${yuri}_2`);
-    env.as('Walt');
-    await api.makePick(lid2, 1, `${walt}_1`);
+  await expectDenied('owner writes the GP 1 list + receipt of a deck left out of the draft', async () => {
+    env.as(lateName);
+    await writeListAndReceipt(db, lid2, late, sam, 1, sam, deckOf2.get(late), {}, { changes: null });
   });
-  const gpMatches = async (l, n) =>
-    (await db.getCollection(P.matches(l))).filter((m) => Number(m.gp) === n).sort((a, b) => (a.id < b.id ? -1 : 1));
-  await step('startRace interrupted before the GP update: 10 matches written, the GP still in draft (API)', async () => {
+  await expectApiError('owner delivers the GP 1 list of a deck left out of the draft', 'failed-precondition', async () => {
+    env.as(lateName);
+    await api.saveDecklist(lid2, { deckId: late, text: deckOf2.get(late).text });
+  });
+  await step('every pilot picks a deck, the organizer for the managed pilot Ugo (API)', async () => {
+    for (const pid of order1) {
+      const deckId = allowedDecks(await env.raw(P.gp(lid2, 1)), pid).decks[0];
+      if (pid === ugo) {
+        env.as('Zoe');
+        await api.makePick(lid2, 1, deckId, { pid });
+      } else {
+        env.as(env.nameOf(pid));
+        await api.makePick(lid2, 1, deckId);
+      }
+    }
+    const gp = await env.raw(P.gp(lid2, 1));
+    assert(gp.picks.length === 7 && new Set(gp.pickedDeckIds).size === 7, `${gp.picks.length} picks`);
+  });
+  let first1 = null;
+  await step('startRace interrupted before the GP update: round 1 written (3 matches, a bye), GP 1 still in draft (API)', async () => {
     env.as('Zoe');
     const lost = Object.assign(new Error('Connessione persa (simulata).'), { code: 'unavailable' });
     db.failNextCommit((ops) => ops.some((op) => op.path === P.gp(lid2, 1)), lost);
@@ -1868,100 +2451,345 @@ async function main() {
     }
     assert(error === lost, `expected the simulated failure, got ${error && error.message}`);
     assert((await env.raw(P.gp(lid2, 1))).status === 'draft', 'the GP left the draft');
-    assert((await gpMatches(lid2, 1)).length === 10, 'matches of the interrupted start');
+    const written = await gpMatches(lid2, 1);
+    assert(written.length === 3, `matches of the interrupted start: ${written.length}`);
+    [first1] = written;
   });
-  const order2 = [walt, max, zoe, yuri];
-  await step('organizer undoes every pick (expect) and restarts the draft with 4 pilots in another order (API)', async () => {
+  if (!first1) {
+    finish(env);
+    return;
+  }
+  await expectApiError('a result while GP 1 is not racing', 'failed-precondition', async () => {
     env.as('Zoe');
-    for (let gp = await env.raw(P.gp(lid2, 1)); gp.picks.length > 0; gp = await env.raw(P.gp(lid2, 1))) {
-      const last = gp.picks[gp.picks.length - 1];
-      await api.undoLastPick(lid2, 1, { expect: { count: gp.picks.length, pid: last.pid, deckId: last.deckId } });
-    }
-    await api.startDraft(lid2, 1, { order: order2 });
-    env.as('Walt');
-    await api.makePick(lid2, 1, `${walt}_1`);
-    env.as('Zoe');
-    await api.makePick(lid2, 1, `${max}_1`, { pid: max });
-    await api.makePick(lid2, 1, `${zoe}_1`);
-    env.as('Yuri');
-    await api.makePick(lid2, 1, `${yuri}_1`);
+    await api.adminSetResult(lid2, first1.id, { g1: 2, g2: 0 });
   });
-  await step('startRace again: the stale matches are deleted first, then 6 matches in batches of 4, then the GP (API)', async () => {
+  await expectApiError('the next round while GP 1 is not racing', 'failed-precondition', async () => {
     env.as('Zoe');
-    const expected = buildMatches(1, order2);
-    const before = await gpMatches(lid2, 1);
-    const fresh = new Map(expected.map((m) => [m.id, m]));
-    const stale = before.filter((m) => {
-      const want = fresh.get(m.id);
-      return !want || want.p1 !== m.p1 || want.p2 !== m.p2;
+    await api.pairNextRound(lid2, 1);
+  });
+  await step('ALLOW organizer leftovers written directly: a match of another round, a result on an interrupted match', async () => {
+    env.as('Zoe');
+    await db.setDoc(P.match(lid2, 'g1-r9-Z'), newMatchData({ ...first1, round: 9, table: 'Z' }));
+    const at = env.now();
+    await db.updateDoc(P.match(lid2, first1.id), {
+      g1: 2,
+      g2: 0,
+      status: 'confirmed',
+      adminResult: { g1: 2, g2: 0, at, by: zoe },
+      confirmedAt: at,
+      updatedAt: at,
+      updatedBy: zoe,
     });
-    assert(stale.length > 4, `only ${stale.length} stale matches: the scenario does not change any pairing`);
-    const from = db.stats.requests.length;
-    const ms = await api.startRace(lid2, 1);
-    assert(ms.length === 6, `${ms.length} matches`);
-    checkRaceRequests(env.requestsSince(from), lid2, 1, 6, stale.length);
-    const after = await gpMatches(lid2, 1);
-    const shape = (list) => JSON.stringify(list.map((m) => [m.id, m.p1, m.p2, m.status]));
-    const wanted = [...expected].sort((a, b) => (a.id < b.id ? -1 : 1));
-    assert(shape(after) === shape(wanted), `matches after the restart: ${shape(after)}`);
-    assert((await env.raw(P.gp(lid2, 1))).status === 'racing', 'not racing');
   });
-  await step('league 2 GP 1: organizer sets every result (strict ranking) and completes it (API)', async () => {
+  await step('startRace again: the 4 stale matches deleted first, round 1 written, then the GP (API)', async () => {
     env.as('Zoe');
-    const rank = [yuri, zoe, max, walt];
-    const matches2 = await gpMatches(lid2, 1);
-    assert(matches2.length === 6, `matches ${matches2.length}`);
-    for (const m of matches2) {
-      const p1Wins = rank.indexOf(m.p1) < rank.indexOf(m.p2);
-      await api.adminSetResult(lid2, m.id, p1Wins ? { g1: 2, g2: 0 } : { g1: 0, g2: 2 });
-    }
-    await api.completeGp(lid2, 1);
+    const revealed = env.revealAt(lid2, 1);
+    const from = db.stats.requests.length;
+    const first = await api.startRace(lid2, 1);
+    checkRaceRequests(env.requestsSince(from), lid2, 1, 3, 4);
+    assert(first.matches.length === 3 && first.bye, JSON.stringify(first));
+    await checkRaceState(lid2, 1);
+    assert(env.revealAt(lid2, 1) === revealed, 'revealAt rewritten');
+  });
+  await step('both pilots of a round 1 match marked absent: a double forfeit 0-0 (API, one transaction each)', async () => {
+    env.as('Zoe');
+    const [between] = await gpMatches(lid2, 1);
+    const [a, b] = [between.p1, between.p2];
+    let from = db.stats.requests.length;
+    const first = await api.markAbsent(lid2, 1, a);
+    assert(first.length === 1 && env.requestsSince(from).length === 1 && env.lastRequest().ops.length === 2, `${first.length} forfeits`);
+    from = db.stats.requests.length;
+    const second = await api.markAbsent(lid2, 1, b);
+    assert(second.length === 1 && env.requestsSince(from).length === 1, `${second.length} forfeits`);
+    const stored = await env.raw(P.match(lid2, between.id));
+    assert(canon([...forfeitOf(stored)].sort()) === canon([a, b].sort()) && stored.g1 === 0 && stored.g2 === 0, JSON.stringify(stored));
+    assert(canon([...(await env.raw(P.gp(lid2, 1))).absent].sort()) === canon([a, b].sort()), 'gp.absent');
+  });
+  await step('league 2 GP 1: the other results, round 2 without the absent pilots, completed after its 2 rounds; GP 2 opens (API)', async () => {
+    env.as('Zoe');
+    for (const m of await gpMatches(lid2, 1)) if (!settled(m)) await api.adminSetResult(lid2, m.id, { g1: 2, g2: 1 });
+    const second = await api.pairNextRound(lid2, 1);
+    assert(second.round === 2 && second.matches.length === 2 && second.bye, JSON.stringify(second));
+    for (const m of await gpMatches(lid2, 1)) if (!settled(m)) await api.adminSetResult(lid2, m.id, { g1: 2, g2: 1 });
+    let refused = null;
+    await api.pairNextRound(lid2, 1).catch((e) => (refused = e.code));
+    assert(refused === 'failed-precondition', `a third round: ${refused}`);
+    const final = await api.completeGp(lid2, 1);
+    assert(final.matchPoints.join() === '4,2,1,0', `match points ${final.matchPoints}`);
     assert((await api.getLeague(lid2)).currentGp === 2, 'GP 2 current');
   });
-  const lateDeck = { main: DECKS[5].main, side: DECKS[5].side, text: DECKS[5].text };
-  await expectDenied('owner writes the GP 2 list + receipt of a deck without earlier lists', async () => {
-    env.as('Yuri');
-    await writeListAndReceipt(db, lid2, `${yuri}_3`, yuri, 2, yuri, lateDeck, {}, { changes: null });
+
+  // ---------------------------------------------------------------- league 2: a late deck at GP 2
+  // The deck left out of the GP 1 draft got no GP 1 list: from GP 2 on only an organizer can deliver its first list.
+  {
+    const lateOwner = env.uid(lateName);
+    const lateDeck = deckOf2.get(late);
+    await expectDenied('owner writes the GP 2 list + receipt of a deck without earlier lists', async () => {
+      env.as(lateName);
+      await writeListAndReceipt(db, lid2, late, lateOwner, 2, lateOwner, lateDeck, {}, { changes: null });
+    });
+    await expectDenied('owner writes only the GP 2 list of a deck without earlier lists', async () => {
+      env.as(lateName);
+      await db.setDoc(P.decklist(lid2, late, 2), await listData(late, lateOwner, 2, lateOwner, lateDeck));
+    });
+    await expectApiError('owner delivers a deck without earlier lists at GP 2', 'failed-precondition', async () => {
+      env.as(lateName);
+      await api.saveDecklist(lid2, { deckId: late, text: lateDeck.text });
+    });
+    const developed = listed1[0];
+    const devName = ownerName2(developed);
+    const devOwner = env.uid(devName);
+    await step('ALLOW owner writes the GP 2 list + receipt of a deck with a GP 1 list', async () => {
+      env.as(devName);
+      const deck = deckOf2.get(developed);
+      await writeListAndReceipt(db, lid2, developed, devOwner, 2, devOwner, deck, { moxfieldUrl: 'https://moxfield.com/decks/dev-gp2' });
+    });
+    await step('organizer forces the late deck in at GP 2 (API, first version: changes null)', async () => {
+      env.as('Zoe');
+      const r = await api.saveDecklist(lid2, { deckId: late, text: lateDeck.text, moxfieldUrl: 'moxfield.com/decks/late2' });
+      assert(r.changes === null, `${r.changes}`);
+      assert((await env.raw(P.decklist(lid2, late, 2))).moxfieldUrl === 'https://moxfield.com/decks/late2', 'forced link');
+    });
+    await expectDenied('owner rewrites the GP 2 list of a deck forced in at GP 2', async () => {
+      env.as(lateName);
+      await writeListAndReceipt(db, lid2, late, lateOwner, 2, lateOwner, lateDeck, {}, { changes: 0 });
+    });
+    await expectApiError('owner changes a deck forced in at GP 2', 'failed-precondition', async () => {
+      env.as(lateName);
+      await api.saveDecklist(lid2, { deckId: late, text: lateDeck.text });
+    });
+    await step('owner develops a deck with its GP 1 list at GP 2 (API)', async () => {
+      env.as(devName);
+      const text = changedText(deckOf2.get(developed), 2);
+      const r = await api.saveDecklist(lid2, { deckId: developed, text, moxfieldUrl: 'https://www.moxfield.com/decks/w1' });
+      assert(r.changes === 2 && r.moxfieldUrl === 'https://moxfield.com/decks/w1', JSON.stringify([r.changes, r.moxfieldUrl]));
+    });
+  }
+
+  // ============================================================================ league 3: the previous app's championship
+  // A championship created with the first version of the app (observed on the live site): settings with
+  // pointsByPilots and no matchPoints, GP 1 in its shape (no decks in the draft, no byes, no absences),
+  // constructors with their decks and GP 1 receipts, registrations open. The first version keeps registering
+  // players and lists on the new rules (its writes are the same), its GP documents are refused; the championship
+  // drafts and plays GP 1 with the new app.
+  let lid3 = null;
+  let code3 = null;
+  const gino = env.as('Gino');
+  await step("league 3 as the previous app left it: settings with pointsByPilots, GP 1 with the draft fields (its organizer's writes are allowed)", async () => {
+    env.as('Gino');
+    lid3 = await api.createLeague({ name: 'Campionato in corso', displayName: 'Gino' });
+    code3 = await api.getInviteCode(lid3);
+    await db.updateDoc(P.league(lid3), { settings: prevSettings() });
+    await db.setDoc(P.gp(lid3, 1), prevGpDoc(1));
+    const league = await env.raw(P.league(lid3));
+    assert(
+      keysOf(league.settings) === 'decksPerConstructor,gpCount,maxChanges,maxCopies,maxSide,minMain,pointsByPilots,sets',
+      keysOf(league.settings)
+    );
+    const gp1 = await env.raw(P.gp(lid3, 1));
+    assert(
+      keysOf(gp1) ===
+        'completedAt,date,deckByPilot,dice,draftOrder,final,number,orderMethod,penalties,pickedDeckIds,picks,pilots,revealAt,startedAt,status,tiebreaks',
+      keysOf(gp1)
+    );
+    assert(gp1.revealAt === null && gp1.status === 'development' && league.registrationOpen === true, 'GP 1 / registrations');
+    assert((await api.getLeague(lid3)).settings.matchPoints.join() === '3,2,1,0', 'normalized match points');
   });
-  await expectDenied('owner writes only the GP 2 list of a deck without earlier lists', async () => {
-    env.as('Yuri');
-    await db.setDoc(P.decklist(lid2, `${yuri}_3`, 2), await listData(`${yuri}_3`, yuri, 2, yuri, lateDeck));
+  if (!lid3) {
+    finish(env);
+    return;
+  }
+  const ivo = env.as('Ivo');
+  const luca = env.as('Luca');
+  const hana = env.as('Hana');
+  const kai = env.as('Kai');
+  // League 3 decks: Gino DECKS[0..1], Ivo [2..3], Kai [4..5], Luca [6..7] (Luca's added late by the organizer).
+  await step('three constructors, one without decks yet; decks with GP 1 receipts (changes null) (API)', async () => {
+    for (const name of ['Ivo', 'Luca']) {
+      env.as(name);
+      await api.joinLeague(lid3, code3, { displayName: name, isConstructor: true });
+    }
+    for (const [i, [name, pid]] of [['Gino', gino], ['Ivo', ivo]].entries()) {
+      env.as(name);
+      for (const slot of [1, 2]) {
+        const deckId = await api.saveDeckMeta(lid3, { ownerId: pid, slot, name: `${name} ${slot}` });
+        await api.saveDecklist(lid3, { deckId, text: DECKS[i * 2 + slot - 1].text });
+      }
+    }
+    const deck = await env.raw(P.deck(lid3, `${ivo}_1`));
+    assert(keysOf(deck) === 'active,createdAt,name,ownerId,slot,submissions', keysOf(deck));
+    assert(deck.submissions[1].changes === null, 'first receipt');
   });
-  await expectApiError('owner delivers a deck without earlier lists at GP 2', 'failed-precondition', async () => {
-    env.as('Yuri');
-    await api.saveDecklist(lid2, { deckId: `${yuri}_3`, text: DECKS[5].text });
+  await step("ALLOW the previous app's registrations and lists: a pilot joins, a constructor joins and delivers a deck (same documents)", async () => {
+    env.as('Hana');
+    await joinBatch({ who: hana, name: 'Hana', l: lid3, c: code3, joinedGp: 1, withUser: true });
+    env.as('Kai');
+    await joinBatch({ who: kai, name: 'Kai', l: lid3, c: code3, joinedGp: 1, isConstructor: true, withUser: true });
+    assert((await env.raw(P.user(kai))).leagues.includes(lid3), 'users/kai');
+    await db.setDoc(P.deck(lid3, `${kai}_1`), deckData(kai, 1, { name: 'Kai 1' }));
+    await writeListAndReceipt(db, lid3, `${kai}_1`, kai, 1, kai, DECKS[4], {}, { changes: null });
   });
-  await step('ALLOW owner writes the GP 2 list + receipt of a deck with a GP 1 list', async () => {
-    env.as('Walt');
-    const deck = { main: DECKS[0].main, side: DECKS[0].side, text: DECKS[0].text };
-    await writeListAndReceipt(db, lid2, `${walt}_1`, walt, 2, walt, deck, { moxfieldUrl: 'https://moxfield.com/decks/walt-gp2' });
+  await step("ALLOW the previous app's settings save and GP schedule (settings with pointsByPilots)", async () => {
+    env.as('Gino');
+    await db.updateDoc(P.league(lid3), { name: 'Campionato in corso 2026', registrationOpen: true, settings: prevSettings() });
+    await db.updateDoc(P.gp(lid3, 1), { date: '2026-02-01T21:00' });
   });
-  await step('organizer forces the late decks in at GP 2 (API, first version: changes null)', async () => {
-    env.as('Zoe');
-    const a = await api.saveDecklist(lid2, { deckId: `${yuri}_3`, text: DECKS[5].text, moxfieldUrl: 'moxfield.com/decks/yuri3' });
-    const b = await api.saveDecklist(lid2, { deckId: `${walt}_2`, text: DECKS[6].text });
-    assert(a.changes === null && b.changes === null, `${a.changes} ${b.changes}`);
-    assert((await env.raw(P.decklist(lid2, `${yuri}_3`, 2))).moxfieldUrl === 'https://moxfield.com/decks/yuri3', 'forced link');
+  await step('the new app closes and reopens the registrations, Kai delivers his second deck: the old settings stay (API)', async () => {
+    env.as('Gino');
+    await api.updateLeague(lid3, { registrationOpen: false });
+    await api.updateLeague(lid3, { registrationOpen: true });
+    env.as('Kai');
+    const deckId = await api.saveDeckMeta(lid3, { ownerId: kai, slot: 2, name: 'Kai 2' });
+    await api.saveDecklist(lid3, { deckId, text: DECKS[5].text });
+    const settings = (await env.raw(P.league(lid3))).settings;
+    assert('pointsByPilots' in settings && !('matchPoints' in settings), keysOf(settings));
   });
-  await expectDenied('owner rewrites the GP 2 list of a deck forced in at GP 2', async () => {
-    env.as('Yuri');
-    await writeListAndReceipt(db, lid2, `${yuri}_3`, yuri, 2, yuri, lateDeck, {}, { changes: 0 });
+  await step('GP 1 lists revealed; Vera joins after the reveal: pilot only (API)', async () => {
+    env.as('Gino');
+    await api.setGpSchedule(lid3, 1, { revealAt: env.now() + MINUTE });
+    env.tick(2 * MINUTE);
+    const vera = env.as('Vera');
+    await api.joinLeague(lid3, code3, { displayName: 'Vera', isConstructor: true });
+    const p = await env.raw(P.participant(lid3, vera));
+    assert(p.joinedGp === 1 && p.isConstructor === false, JSON.stringify(p));
   });
-  await expectApiError('owner changes a deck forced in at GP 2', 'failed-precondition', async () => {
-    env.as('Yuri');
-    await api.saveDecklist(lid2, { deckId: `${yuri}_3`, text: DECKS[5].text });
+  await expectDenied('self-join as constructor after the GP 1 reveal', async () => {
+    env.as('Nico');
+    await joinBatch({ l: lid3, c: code3, isConstructor: true, joinedGp: 1 });
   });
-  await step('owner develops a deck with its GP 1 list at GP 2 (API)', async () => {
-    env.as('Walt');
-    const text = changedText(DECKS[0], 2);
-    const r = await api.saveDecklist(lid2, { deckId: `${walt}_1`, text, moxfieldUrl: 'https://www.moxfield.com/decks/w1' });
-    assert(r.changes === 2 && r.moxfieldUrl === 'https://moxfield.com/decks/w1', JSON.stringify([r.changes, r.moxfieldUrl]));
+  await expectDenied('owner renames a deck after the GP 1 reveal', async () => {
+    env.as('Ivo');
+    await db.updateDoc(P.deck(lid3, `${ivo}_2`), { name: 'Ivo Nuovo' });
+  });
+  await expectDenied('constructor creates a new deck after the GP 1 reveal', async () => {
+    env.as('Luca');
+    await db.setDoc(P.deck(lid3, `${luca}_1`), deckData(luca, 1));
+  });
+  await expectApiError('constructor creates a new deck after the GP 1 reveal', 'failed-precondition', async () => {
+    env.as('Luca');
+    await api.saveDeckMeta(lid3, { ownerId: luca, slot: 1, name: 'Luca 1' });
+  });
+  await step("organizer adds Luca's late decks after the GP 1 reveal and forces their GP 1 lists (API)", async () => {
+    env.as('Gino');
+    for (const slot of [1, 2]) {
+      const deckId = await api.saveDeckMeta(lid3, { ownerId: luca, slot, name: `Luca ${slot}` });
+      const r = await api.saveDecklist(lid3, { deckId, text: DECKS[5 + slot].text });
+      assert(r.changes === null, `${r.changes}`);
+    }
+  });
+  const prevCreateLeague = (l, uid, gp1) => [
+    {
+      type: 'set',
+      path: P.league(l),
+      data: {
+        name: 'Lega della versione precedente',
+        ownerUid: uid,
+        adminUids: [uid],
+        createdAt: SERVER_TIME,
+        status: 'active',
+        registrationOpen: true,
+        currentGp: 1,
+        settings: prevSettings(),
+      },
+    },
+    { type: 'set', path: P.invite(l), data: { code: 'ABCDEFGHJK' } },
+    { type: 'set', path: P.gp(l, 1), data: gp1 },
+    {
+      type: 'set',
+      path: P.participant(l, uid),
+      data: { uid, displayName: 'Gino', isConstructor: true, active: true, managed: false, joinedAt: SERVER_TIME, joinedGp: 1 },
+    },
+    { type: 'set', path: P.user(uid), data: { displayName: 'Gino', leagues: arrayUnion(l) }, merge: true },
+  ];
+  await expectDenied("the previous app's createLeague (GP 1 in its shape)", async () => {
+    env.as('Gino');
+    await db.batch(prevCreateLeague('prevAppLeague1', gino, prevGpDoc(1)));
+  });
+  await step("ALLOW the same batch with the new GP 1: the previous app's settings are accepted", async () => {
+    env.as('Gino');
+    await db.batch(prevCreateLeague('prevAppLeague2', gino, newGpDoc(1)));
+  });
+  await expectDenied("the previous app's makePick while GP 1 is in development", async () => {
+    env.as('Ivo');
+    await db.updateDoc(P.gp(lid3, 1), {
+      picks: [{ pid: ivo, deckId: `${ivo}_1`, at: env.now(), by: ivo }],
+      pickedDeckIds: [`${ivo}_1`],
+    });
+  });
+  await step('league 3: the GP 1 draft over the GP fields of the first version: dice order, every pilot picks (API)', async () => {
+    env.as('Gino');
+    await api.startDraft(lid3, 1);
+    const gp = await env.raw(P.gp(lid3, 1));
+    assert(gp.status === 'draft' && gp.draftOrder.length === 6 && gp.draftDecks.length === 8, JSON.stringify(gp));
+    for (const pid of gp.draftOrder) {
+      env.as(env.nameOf(pid));
+      await api.makePick(lid3, 1, allowedDecks(await env.raw(P.gp(lid3, 1)), pid).decks[0]);
+    }
+  });
+  let matches3 = [];
+  await step('league 3: startRace of GP 1 adds the fields of the Swiss rounds, the lists already public stay so (API)', async () => {
+    env.as('Gino');
+    const revealed = env.revealAt(lid3, 1);
+    const from = db.stats.requests.length;
+    matches3 = (await api.startRace(lid3, 1)).matches;
+    checkRaceRequests(env.requestsSince(from), lid3, 1, matches3.length);
+    await checkRaceState(lid3, 1);
+    const gp = await env.raw(P.gp(lid3, 1));
+    assert(Object.keys(newGpDoc(1)).every((k) => k in gp), keysOf(gp));
+    assert(env.revealAt(lid3, 1) === revealed, 'revealAt rewritten');
+  });
+  await expectDenied("the previous app's match (no decks, no forfeit) created by the organizer", async () => {
+    env.as('Gino');
+    const { d1, d2, forfeit, ...old } = newMatchData({ gp: 1, round: 9, table: 'A', p1: ivo, p2: kai, d1: 'x', d2: 'y' });
+    await db.setDoc(P.match(lid3, 'g1-r9-A'), old);
+  });
+  await step('league 3 GP 1: Hana leaves (a forfeit), reports by two players, the rest by the organizer over 3 rounds, completed; GP 2 opens (API)', async () => {
+    env.as('Gino');
+    assert((await api.markAbsent(lid3, 1, hana)).length === 1, 'forfeit of Hana');
+    const reported = matches3.find((m) => [m.p1, m.p2].every((p) => [ivo, kai, luca, gino].includes(p)));
+    if (reported) {
+      for (const pid of [reported.p1, reported.p2]) {
+        env.as(env.nameOf(pid));
+        await api.reportResult(lid3, reported.id, { g1: 2, g2: 1 });
+      }
+    }
+    env.as('Gino');
+    for (let round = 1; round <= 3; round++) {
+      if (round > 1) await api.pairNextRound(lid3, 1);
+      for (const m of await gpMatches(lid3, 1)) if (!settled(m)) await api.adminSetResult(lid3, m.id, { g1: 0, g2: 2 });
+    }
+    const final = await api.completeGp(lid3, 1);
+    assert(final.matchPoints.join() === '3,2,1,0', `match points ${final.matchPoints}`);
+    assert(keysOf(await env.raw(P.gp(lid3, 2))) === keysOf(newGpDoc(2)), 'GP 2 shape');
+    const league = await env.raw(P.league(lid3));
+    assert(league.currentGp === 2 && 'pointsByPilots' in league.settings && !('matchPoints' in league.settings), JSON.stringify(league));
+  });
+  await step('league 3 GP 2: Kai develops his deck (1 change, API)', async () => {
+    env.as('Kai');
+    const r = await api.saveDecklist(lid3, { deckId: `${kai}_1`, text: changedText(DECKS[4], 1) });
+    assert(r.changes === 1, `changes ${r.changes}`);
   });
 
   // ============================================================================ deletion
+  let strayList = null;
+  await step('ALLOW organizer writes a list version without its receipt, outside the app (deleteLeague must remove it too)', async () => {
+    env.as('Anna');
+    const deckPaths = db.paths().filter((p) => p.startsWith(`leagues/${lid}/decks/`));
+    for (const path of deckPaths) {
+      const deck = await env.raw(path);
+      const deckId = path.slice(path.lastIndexOf('/') + 1);
+      const gp = [1, 2, 3, 4].find((n) => !(String(n) in deck.submissions) && !db.paths().includes(P.decklist(lid, deckId, n)));
+      if (gp) {
+        strayList = P.decklist(lid, deckId, gp);
+        await db.setDoc(strayList, await listData(deckId, deck.ownerId, gp, anna, brunoDeck));
+        break;
+      }
+    }
+    assert(strayList && db.paths().includes(strayList), 'no deck without a list version to write');
+  });
   await step('owner deletes league 1: batches of at most 19 deletes, then the league on its own (API)', async () => {
     env.as('Anna');
-    const docs = db.paths().filter((p) => p.startsWith(`leagues/${lid}/`)).length;
+    const existing = new Set(db.paths().filter((p) => p.startsWith(`leagues/${lid}/`)));
     const from = db.stats.requests.length;
     await api.deleteLeague(lid);
     const reqs = env.requestsSince(from);
@@ -1972,16 +2800,28 @@ async function main() {
     assert(leagueAt >= 0 && reqs[leagueAt].ops.length === 1, 'the league is not deleted on its own');
     const chunks = reqs.slice(0, leagueAt);
     assert(chunks.every((r) => r.ops.length <= DELETE_BATCH && r.ops.every((op) => op.method === 'delete')), 'batches');
-    const deleted = chunks.flatMap((r) => r.ops).length;
-    assert(deleted === docs && chunks.length > 1, `${docs} documents, ${deleted} deleted in ${chunks.length} batches`);
+    // Every document is deleted once; the other deletes are list versions that may not exist (one per deck and GP).
+    const deleted = chunks.flatMap((r) => r.ops.map((op) => op.path));
+    const missing = deleted.filter((p) => !existing.has(p));
+    assert(new Set(deleted).size === deleted.length, 'a document deleted twice');
+    assert(
+      deleted.length - missing.length === existing.size && missing.every((p) => p.includes('/decklists/')) && chunks.length > 1,
+      `${existing.size} documents, ${deleted.length} deleted (${missing.length} missing) in ${chunks.length} batches`
+    );
     assert(reqs.slice(leagueAt + 1).every((r) => r.ops.every((op) => op.path === P.user(anna))), 'writes after the league');
   });
-  await step('owner deletes league 2 (API)', async () => {
-    env.as('Zoe');
-    await api.deleteLeague(lid2);
-    const left2 = db.paths().filter((p) => p === `leagues/${lid2}` || p.startsWith(`leagues/${lid2}/`));
-    assert(left2.length === 0, `left: ${left2.join(', ')}`);
-  });
+  for (const [l, owner] of [
+    [lid2, 'Zoe'],
+    [lid3, 'Gino'],
+    ['prevAppLeague2', 'Gino'],
+  ]) {
+    await step(`owner deletes ${l === lid2 ? 'league 2' : l === lid3 ? 'league 3' : "the previous app's league"} (API)`, async () => {
+      env.as(owner);
+      await api.deleteLeague(l);
+      const left = db.paths().filter((p) => p === `leagues/${l}` || p.startsWith(`leagues/${l}/`));
+      assert(left.length === 0, `left: ${left.join(', ')}`);
+    });
+  }
 
   await checkBudgetsAndCoverage(env);
   finish(env);
@@ -2082,12 +2922,7 @@ function printStats(s) {
 }
 
 main().catch((e) => {
+  // A crash outside any step (some state an earlier failure left behind): the report still ends normally.
   record(false, 'harness crashed', e && (e.stack || e.message));
-  document.getElementById('results').textContent = [
-    '=== RULES CHECK ===',
-    ...lines,
-    `MUTATIONS: ${MUTATIONS.length}`,
-    `SUMMARY: ${passed} passed, ${failed} failed`,
-    '=== END ===',
-  ].join('\n');
+  finish(null);
 });

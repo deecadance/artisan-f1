@@ -1,39 +1,17 @@
 // Draft room of a GP: pick order (with the dice), whose turn it is, and the deck board where the pilot on
-// turn (or an organizer on their behalf) picks the deck to race. Also exports small helpers shared by the
-// other GP modules (gp-race.js, gp-admin.js, gp.js), which import from here and never the other way round.
+// turn (or an organizer on their behalf) picks the deck to race. Also exports DiceRolls and PickOrder for the
+// organizer's draft cards (gp-admin.js).
 import { html, useState } from '../ui/preact.js';
 import { Alert, Badge, Button, Card, Loading, confirmDialog } from '../ui/components.js';
 import { DeckChip, PlayerChip } from '../ui/chips.js';
-import { listColors, useAction, useEffectiveLists, useLeague, usePool, useStore } from '../ui/hooks.js';
+import { scrollToId, useAction, useGpLists, useLeague, useStore } from '../ui/hooks.js';
 import { CopyListButton, DeckSummary, DecklistView } from '../ui/decklist-view.js';
 import { Icon } from '../ui/icons.js';
-import { plural } from '../ui/format.js';
-import { currentPicker, draftableDecks, isDraftComplete, previousDeckOf } from '../logic/draft.js';
+import { joinNames, plural } from '../ui/format.js';
+import { allowedDecks, currentPicker, draftableDecks, isDraftComplete } from '../logic/draft.js';
 
-/* ---------------------------------------------------------------- shared helpers */
-
-/**
- * Effective lists of `decks` for GP `gpNumber`, the card pool, `reload()` (fetches failed lists again) and two
- * accessors: `listOf(deckId)` → the resolved list or null (missing, still hidden or not loaded),
- * `colorsOf(deckId)` → 'WU' or null.
- */
-export function useGpLists(decks, gpNumber) {
-  const ctx = useLeague();
-  const { pool } = usePool(ctx.settings.sets);
-  const { lists, loading, reload } = useEffectiveLists(decks, gpNumber);
-  const listOf = (deckId) => {
-    const entry = lists[deckId];
-    return entry && !entry.hidden && entry.list ? entry.list : null;
-  };
-  const colorsOf = (deckId) => listColors(listOf(deckId), pool);
-  return { pool, lists, loading, reload, listOf, colorsOf };
-}
-
-/** Smoothly scrolls to the element with this id (if it is on the page). */
-export function scrollToId(id, block = 'start') {
-  const el = document.getElementById(id);
-  if (el) el.scrollIntoView({ behavior: 'smooth', block });
-}
+// draft.js reason for a deck the pilot on turn drove in an earlier GP.
+const DRIVEN_REASON = 'Hai già guidato questo mazzo in un GP precedente.';
 
 /** Every d20 roll of a pilot, in order (re-rolls after ties included). */
 export function DiceRolls({ rolls }) {
@@ -45,7 +23,7 @@ export function DiceRolls({ rolls }) {
 
 const METHOD_TEXT = {
   dice: 'Ordine deciso dal tiro di dado (d20): chi ha fatto di più sceglie per primo.',
-  standings: 'Ordine inverso della classifica piloti: chi ha meno punti sceglie per primo.',
+  standings: 'Ordine inverso della classifica piloti: chi ha meno punti sceglie per primo; a parità decide il dado.',
   manual: 'Ordine fissato dall’organizzatore.',
 };
 
@@ -78,7 +56,7 @@ export function PickOrder({ gp, colorsOf }) {
 
 /* ---------------------------------------------------------------- whose turn */
 
-function TurnBanner({ gp, picker, myPrevDeck, listOf }) {
+function TurnBanner({ gp, picker, drivenNote, listOf }) {
   const ctx = useLeague();
   const n = gp.number;
   const order = gp.draftOrder || [];
@@ -103,9 +81,7 @@ function TurnBanner({ gp, picker, myPrevDeck, listOf }) {
     </${Alert}>`;
   }
 
-  const prevNote =
-    myPrevDeck &&
-    html`<p class="small">Non puoi riprendere <${DeckChip} deckId=${myPrevDeck} showOwner=${false} />: l’hai pilotato nel GP ${n - 1}.</p>`;
+  const prevNote = drivenNote && html`<p class="small">${drivenNote}</p>`;
 
   if (picker === me) {
     return html`<div class="card card-highlight">
@@ -115,7 +91,7 @@ function TurnBanner({ gp, picker, myPrevDeck, listOf }) {
         title="Tocca a te!"
         actions=${html`<${Button} variant="primary" size="lg" icon="cards" onClick=${() => scrollToId('gp-deck-board')}>Scegli il mazzo</${Button}>`}
       >
-        <p>Scegli il mazzo che piloterai nel GP ${n}: tocca «Scegli» su uno dei mazzi disponibili qui sotto.</p>
+        <p>Scegli il mazzo che guiderai nel GP ${n}: tocca «Scegli» su uno dei mazzi disponibili qui sotto.</p>
         ${prevNote}
       </${Alert}>
     </div>`;
@@ -201,9 +177,7 @@ function DeckBoard({ gp, picker, lists, listsLoading, onRetry, pool, colorsOf })
   const [openIds, setOpenIds] = useState(() => new Set());
   const [pending, setPending] = useState(null);
   const n = gp.number;
-  const prevGp = ctx.gpByNumber[n - 1] || null;
-  const hasList = (deckId) => ctx.hasList(deckId, n);
-  const entries = draftableDecks({ decks: ctx.decks, gp, prevGp, pid: picker, hasList });
+  const entries = draftableDecks({ decks: ctx.decks, gp, pid: picker });
   const complete = isDraftComplete(gp);
 
   const pickedBy = {};
@@ -212,18 +186,13 @@ function DeckBoard({ gp, picker, lists, listsLoading, onRetry, pool, colorsOf })
     pickedBy[p.deckId] = p.pid;
     pickIndex[p.deckId] = i;
   });
-  const prevDeckId = picker ? previousDeckOf(prevGp, picker) : null;
   const self = !!picker && picker === ctx.myPid;
   const canPick = !!picker && !!ctx.uid && (self || ctx.isAdmin);
   const pickLabel = !canPick ? null : self ? 'Scegli' : `Scegli per ${ctx.nameOf(picker)}`;
 
   const noteFor = (e) => {
     if (e.available || pickedBy[e.deck.id]) return null;
-    if (prevDeckId && e.deck.id === prevDeckId && e.deck.active !== false && hasList(e.deck.id)) {
-      return self
-        ? 'L’hai pilotato nel GP precedente: questa volta non puoi sceglierlo.'
-        : `${ctx.nameOf(picker)} l’ha pilotato nel GP precedente: non può sceglierlo.`;
-    }
+    if (e.reason === DRIVEN_REASON && !self) return `${ctx.nameOf(picker)} l’ha già guidato in un GP precedente.`;
     return e.reason;
   };
 
@@ -243,14 +212,14 @@ function DeckBoard({ gp, picker, lists, listsLoading, onRetry, pool, colorsOf })
     const ok = await confirmDialog({
       title: self ? `Scegli «${name}»?` : `«${name}» per ${who}?`,
       message: self
-        ? `Piloterai ${name} di ${owner} nel GP ${n}, esattamente come pubblicato, sideboard compresa.${ownDeck ? ' È un tuo mazzo: prendi i punti in entrambe le classifiche.' : ''} La scelta è definitiva.`
-        : `${who} piloterà ${name} di ${owner} nel GP ${n}. La scelta è definitiva.`,
+        ? `Guiderai ${name} di ${owner} nel GP ${n}, esattamente come pubblicato, sideboard compresa.${ownDeck ? ' È un tuo mazzo: prendi i punti in entrambe le classifiche.' : ''} La scelta è definitiva.`
+        : `${who} guiderà ${name} di ${owner} nel GP ${n}. La scelta è definitiva.`,
       confirmLabel: 'Scegli',
     });
     if (!ok) return;
     setPending(deck.id);
     await run(() => (self ? api.makePick(ctx.lid, n, deck.id) : api.makePick(ctx.lid, n, deck.id, { pid: picker })), {
-      success: self ? `Hai scelto ${name}. Buona gara!` : `${who} piloterà ${name}.`,
+      success: self ? `Hai scelto ${name}. Buona gara!` : `${who} guiderà ${name}.`,
     });
     setPending(null);
   };
@@ -308,7 +277,10 @@ function DraftRules() {
   return html`<${Card} title="Regole della scelta" icon="book" tone="flat">
     <ul class="small" style="margin:0;padding-left:20px">
       <li>Puoi scegliere anche un tuo mazzo: in quel caso prendi i punti in entrambe le classifiche.</li>
-      <li>Non puoi scegliere il mazzo che hai pilotato nel GP precedente.</li>
+      <li>
+        Non puoi scegliere un mazzo che hai già guidato in un GP precedente, a meno che tutti i mazzi ancora liberi siano
+        già stati guidati da te.
+      </li>
       <li>Un mazzo scelto esce dal draft; i mazzi che nessuno sceglie non fanno punti in questo GP.</li>
       <li>Il mazzo si gioca esattamente come pubblicato, sideboard compresa, senza modifiche.</li>
     </ul>
@@ -325,13 +297,19 @@ export function DraftSection({ gp }) {
   const picks = gp.picks || [];
   const me = ctx.myPid;
   const stillToPick = !!me && order.includes(me) && !picks.some((p) => p.pid === me);
-  const myPrevDeck = stillToPick ? previousDeckOf(ctx.gpByNumber[n - 1] || null, me) : null;
+  const driven = stillToPick && gp.driven && Array.isArray(gp.driven[me]) ? gp.driven[me] : [];
+  let drivenNote = null;
+  if (driven.length > 0) {
+    drivenNote = allowedDecks(gp, me).repeat
+      ? 'Hai già guidato tutti i mazzi ancora liberi: puoi sceglierne uno qualsiasi.'
+      : `Non puoi scegliere i mazzi che hai già guidato: ${joinNames(driven.map((id) => ctx.deckName(id)))}.`;
+  }
   const methodText = METHOD_TEXT[gp.orderMethod];
   return html`
-    <${TurnBanner} gp=${gp} picker=${picker} myPrevDeck=${myPrevDeck} listOf=${listOf} />
+    <${TurnBanner} gp=${gp} picker=${picker} drivenNote=${drivenNote} listOf=${listOf} />
     <${Card} title="Ordine di scelta" icon="dice" actions=${html`<${Badge} tone="outline">${picks.length} di ${order.length} scelte</${Badge}>`}>
       <div class="stack-sm">
-        <p class="small muted mb-0">${methodText ? `${methodText} ` : ''}Il numero è anche il numero di pilota nel girone.</p>
+        ${methodText && html`<p class="small muted mb-0">${methodText}</p>`}
         <${PickOrder} gp=${gp} colorsOf=${colorsOf} />
       </div>
     </${Card}>

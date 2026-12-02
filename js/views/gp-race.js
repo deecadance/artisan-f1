@@ -1,53 +1,45 @@
-// Race and results of a GP: the pilots with their decks, the rounds with result reporting (each player
-// reports from the phone, the opponent confirms, organizers can set or clear any result), the live GP table
-// with the rulebook tiebreakers and, once the GP is completed, the frozen final results.
+// Race and results of a GP: my next match, the Swiss rounds paired so far with result reporting (each player reports
+// from the phone, the opponent confirms; organizers set or clear any result and record forfeits with «Gestisci»),
+// the live table of the evening with match points and, once the GP is completed, the frozen results of pilots,
+// decks and teams.
 import { html, useState } from '../ui/preact.js';
 import { Alert, Badge, Button, Card, Modal, Position, confirmDialog } from '../ui/components.js';
 import { DeckChip, MatchStatusBadge, PlayerChip } from '../ui/chips.js';
-import { useAction, useLeague, useStore } from '../ui/hooks.js';
+import { scrollToId, useAction, useGpLists, useLeague, useStore } from '../ui/hooks.js';
 import { CopyListButton } from '../ui/decklist-view.js';
+import { gpRounds, pilotRounds } from '../ui/derive.js';
 import { Icon } from '../ui/icons.js';
-import { joinNames, ordinal, scoreText } from '../ui/format.js';
-import { computeGpStandings } from '../logic/gpStandings.js';
-import { SCORE_OPTIONS, hasResult, isValidScore, matchWinner } from '../logic/results.js';
-import { byesByRound } from '../logic/schedule.js';
-import { pointsTableFor } from '../logic/settings.js';
-import { scrollToId, useGpLists } from './gp-draft.js';
+import { joinNames, matchPointsText, plural, scoreText, signed } from '../ui/format.js';
+import { computeGpResults, matchPoints } from '../logic/scoring.js';
+import { SCORE_OPTIONS, forfeitOf, hasResult, isValidScore, matchWinner } from '../logic/results.js';
 
 /* ---------------------------------------------------------------- helpers */
 
 /**
- * GP table with the rulebook tiebreakers, from the matches of the GP.
+ * Results of the GP evening from its matches (computeGpResults): `onlyConfirmed` → only confirmed results and
+ * forfeits count, otherwise reported results count too (provisional table); disputed results never count.
  * @param {object} ctx league ctx
  * @param {object} gp
- * @param {boolean} onlyConfirmed true → only confirmed results count
+ * @param {boolean} [onlyConfirmed]
  */
-export function gpTable(ctx, gp, onlyConfirmed = false) {
-  const pilots = gp.pilots || [];
-  return computeGpStandings({
-    pilots,
+export function gpResults(ctx, gp, onlyConfirmed = false) {
+  return computeGpResults({
+    gp,
     matches: ctx.matchesByGp[gp.number] || [],
-    tiebreaks: gp.tiebreaks || [],
-    pointsTable: pointsTableFor(pilots.length, ctx.settings),
+    settings: ctx.settings,
     onlyConfirmed,
+    decks: ctx.decks,
   });
 }
 
 /** Decks raced in the GP (frozen pilot → deck map, plus the final rows). */
 function raceDecks(ctx, gp) {
   const ids = new Set(Object.values(gp.deckByPilot || {}));
-  for (const r of (gp.final && gp.final.rows) || []) if (r.deckId) ids.add(r.deckId);
+  for (const r of (gp.final && Array.isArray(gp.final.pilots) ? gp.final.pilots : [])) if (r.deckId) ids.add(r.deckId);
   return ctx.decks.filter((d) => ids.has(d.id));
 }
 
 const opponentOf = (match, pid) => (match.p1 === pid ? match.p2 : match.p1);
-
-/** `pids` in the GP's pilot (draft) order, as the tables list them. */
-export function inPilotOrder(gp, pids) {
-  const order = gp.pilots || gp.draftOrder || [];
-  const rank = (pid) => (order.includes(pid) ? order.indexOf(pid) : order.length);
-  return [...pids].sort((a, b) => rank(a) - rank(b));
-}
 
 /** A player's own report when it holds a valid score, else null. */
 function reportOf(match, pid) {
@@ -78,8 +70,12 @@ function ownWords(match, pid, score) {
 }
 
 const sameScore = (a, b) => !!a && !!b && a.g1 === b.g1 && a.g2 === b.g2;
+const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 
-const signed = (n) => (n > 0 ? `+${n}` : n < 0 ? `−${Math.abs(n)}` : '0');
+/** "assente Bruno" / "assenti Bruno e Carla" for a forfeit. */
+function absentText(ctx, absent) {
+  return `${absent.length > 1 ? 'assenti' : 'assente'} ${joinNames(absent.map((pid) => ctx.nameOf(pid)))}`;
+}
 
 function PenaltyMark() {
   return html`<span title="Penalità di fair play: 0 punti in questo GP" style="color:var(--danger)"><${Icon} name="shield" size=${14} /></span>`;
@@ -136,6 +132,14 @@ function PlayerReport({ match }) {
     });
     if (ok) setEditing(true);
   };
+
+  const absent = forfeitOf(match);
+  if (absent.length) {
+    let text = `${oppName} era assente: hai vinto a tavolino 2–0.`;
+    if (absent.length === 2) text = 'Eravate assenti entrambi: il match è perso a tavolino 0–2 da tutti e due.';
+    else if (absent[0] === me) text = 'Risultavi assente: hai perso il match a tavolino 0–2.';
+    return html`<p class="small muted mb-0">${text} L’ha segnato un organizzatore: se non torna, parlane con lui.</p>`;
+  }
 
   if (match.adminResult) {
     return html`<p class="small muted mb-0">Il risultato l’ha fissato un organizzatore: se non torna, parlane con lui.</p>`;
@@ -201,7 +205,7 @@ function PlayerReport({ match }) {
   </div>`;
 }
 
-/* ---------------------------------------------------------------- organizer result */
+/* ---------------------------------------------------------------- organizer: result or forfeit */
 
 function AdminResultModal({ match, onClose }) {
   const ctx = useLeague();
@@ -209,7 +213,8 @@ function AdminResultModal({ match, onClose }) {
   const [run, busy] = useAction();
   const n1 = ctx.nameOf(match.p1);
   const n2 = ctx.nameOf(match.p2);
-  const touched = match.status !== 'pending' || !!match.adminResult || Object.keys(match.reports || {}).length > 0;
+  const absent = forfeitOf(match);
+  const touched = match.status !== 'pending' || !!match.adminResult || absent.length > 0 || Object.keys(match.reports || {}).length > 0;
 
   const setResult = (g1, g2) =>
     run(
@@ -220,10 +225,19 @@ function AdminResultModal({ match, onClose }) {
       { success: `Risultato salvato: ${n1} ${g1}–${g2} ${n2}.` }
     );
 
+  const setForfeit = (pids, success) =>
+    run(
+      async () => {
+        await api.setForfeit(ctx.lid, match.id, pids);
+        onClose();
+      },
+      { success }
+    );
+
   const clear = async () => {
     const ok = await confirmDialog({
       title: 'Cancellare il risultato?',
-      message: `${n1} – ${n2} torna da giocare: si cancellano anche i risultati segnati dai giocatori.`,
+      message: `${n1} – ${n2} torna da giocare: si cancellano anche i risultati segnati dai giocatori e l’eventuale sconfitta a tavolino.`,
       confirmLabel: 'Cancella risultato',
       danger: true,
     });
@@ -244,6 +258,19 @@ function AdminResultModal({ match, onClose }) {
     </li>`;
   };
 
+  let adminLine = null;
+  if (absent.length) adminLine = `a tavolino, ${absentText(ctx, absent)} (vale come confermato)`;
+  else if (match.adminResult && isValidScore(match.adminResult.g1, match.adminResult.g2)) {
+    adminLine = `${scoreText(match.adminResult.g1, match.adminResult.g2)} (vale come confermato)`;
+  }
+
+  const forfeits = [
+    { pids: [match.p1], top: 'Assente', label: n1, success: `${n1} perde a tavolino 0–2.` },
+    { pids: [match.p2], top: 'Assente', label: n2, success: `${n2} perde a tavolino 0–2.` },
+    { pids: [match.p1, match.p2], top: 'Assenti', label: 'entrambi', success: 'Entrambi perdono a tavolino 0–2.' },
+  ];
+  const ellipsis = 'display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+
   return html`<${Modal}
     title=${`Turno ${match.round} · tavolo ${match.table}`}
     onClose=${onClose}
@@ -254,19 +281,18 @@ function AdminResultModal({ match, onClose }) {
     <div class="stack">
       <div class="row-between">
         <span class="row"><${PlayerChip} pid=${match.p1} /><span class="muted">vs</span><${PlayerChip} pid=${match.p2} /></span>
-        <${MatchStatusBadge} status=${match.status} />
+        <${MatchStatusBadge} status=${match.status} forfeit=${absent.length > 0} />
       </div>
       <ul class="small" style="margin:0;padding-left:20px">
         ${reportLine(match.p1)}
         ${reportLine(match.p2)}
-        ${match.adminResult &&
-        html`<li><strong>Organizzatore</strong>: ${scoreText(match.adminResult.g1, match.adminResult.g2)} (vale come confermato)</li>`}
+        ${adminLine && html`<li><strong>Organizzatore</strong>: ${adminLine}</li>`}
       </ul>
       <div class="stack-sm">
         <p class="small strong mb-0">Imposta il risultato (game di ${n1} – game di ${n2})</p>
         <div class="score-picker" role="group" aria-label="Risultato del match">
           ${SCORE_OPTIONS.map(([g1, g2]) => {
-            const active = match.status === 'confirmed' && match.g1 === g1 && match.g2 === g2;
+            const active = match.status === 'confirmed' && !absent.length && match.g1 === g1 && match.g2 === g2;
             return html`<button
               key=${`${g1}-${g2}`}
               type="button"
@@ -275,11 +301,31 @@ function AdminResultModal({ match, onClose }) {
               disabled=${busy}
               onClick=${() => setResult(g1, g2)}
             >
-              <span class="tiny" style="display:block;margin-bottom:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">vince ${g1 > g2 ? n1 : n2}</span> ${g1}–${g2}
+              <span class="tiny" style=${`${ellipsis};margin-bottom:3px`}>vince ${g1 > g2 ? n1 : n2}</span> ${g1}–${g2}
             </button>`;
           })}
         </div>
         <p class="tiny muted mb-0">Il risultato dell’organizzatore vale come confermato e prevale su quelli segnati dai giocatori.</p>
+      </div>
+      <div class="stack-sm">
+        <p class="small strong mb-0">Sconfitta a tavolino</p>
+        <div class="score-picker score-picker-3" role="group" aria-label="Chi era assente">
+          ${forfeits.map((o) => {
+            const active = absent.length > 0 && sameSet(absent, o.pids);
+            return html`<button
+              key=${o.pids.join('|')}
+              type="button"
+              class=${active ? 'active' : ''}
+              aria-pressed=${active ? 'true' : 'false'}
+              disabled=${busy}
+              onClick=${() => setForfeit(o.pids, o.success)}
+            >
+              <span class="tiny" style=${`${ellipsis};margin-bottom:3px`}>${o.top}</span>
+              <span style=${ellipsis}>${o.label}</span>
+            </button>`;
+          })}
+        </div>
+        <p class="tiny muted mb-0">Chi è assente perde 0-2 e l’avversario presente vince 2-0; se mancano entrambi, perdono 0-2 tutti e due.</p>
       </div>
     </div>
   </${Modal}>`;
@@ -294,32 +340,41 @@ function MatchCard({ match, gp, colorsOf }) {
   const mine = !!me && (match.p1 === me || match.p2 === me);
   const racing = gp.status === 'racing';
   const disputed = match.status === 'disputed';
+  const absent = forfeitOf(match);
   const winner = disputed ? null : matchWinner(match);
-  const showScore = hasResult(match) && !disputed;
+  const counts = hasResult(match) && !disputed;
+  const showScore = counts && absent.length < 2;
 
   const side = (pid, right) => {
-    const deckId = gp.deckByPilot ? gp.deckByPilot[pid] : null;
+    const deckId = (pid === match.p1 ? match.d1 : match.d2) || ctx.deckOf(gp.number, pid);
+    const pts = counts ? matchPoints(match, pid, ctx.settings.matchPoints) : null;
     const cls = ['match-side', right && 'right', winner === pid && 'winner'].filter(Boolean).join(' ');
     return html`<div class=${cls}>
-      <${PlayerChip} pid=${pid} />
+      <${PlayerChip} pid=${pid} showRole=${false} />
       ${deckId && html`<${DeckChip} deckId=${deckId} colors=${colorsOf(deckId)} showOwner=${false} />`}
+      <span class="row" style=${`gap:4px${right ? ';justify-content:flex-end' : ''}`}>
+        ${absent.includes(pid) && html`<${Badge} tone="danger">assente</${Badge}>`}
+        ${pts != null && html`<span class="tiny muted">${plural(pts, 'punto', 'punti')}</span>`}
+      </span>
     </div>`;
   };
 
+  let score = html`<span class="vs">${disputed ? '?' : 'vs'}</span>`;
+  if (absent.length === 2) score = html`<span class="vs">a tavolino</span>`;
+  else if (showScore) score = scoreText(match.g1, match.g2);
+
   return html`<div id=${`match-${match.id}`} class=${`match${mine ? ' is-mine' : ''}`}>
     ${side(match.p1, false)}
-    <div class="match-score">
-      ${showScore ? scoreText(match.g1, match.g2) : html`<span class="vs">${disputed ? '?' : 'vs'}</span>`}
-    </div>
+    <div class="match-score">${score}</div>
     ${side(match.p2, true)}
     <div class="span-2 stack-sm">
       <div class="row-between">
-        <span class="tiny muted">Tavolo ${match.table}${match.adminResult ? ' · risultato dell’organizzatore' : ''}</span>
+        <span class="tiny muted">Tavolo ${match.table}${match.adminResult && !absent.length ? ' · risultato dell’organizzatore' : ''}</span>
         <div class="row">
-          <${MatchStatusBadge} status=${match.status} />
+          <${MatchStatusBadge} status=${match.status} forfeit=${absent.length > 0} />
           ${racing &&
           ctx.isAdmin &&
-          html`<${Button} size="sm" variant="ghost" icon="crown" title="Imposta o cancella il risultato" onClick=${() => setManaging(true)}>Gestisci</${Button}>`}
+          html`<${Button} size="sm" variant="ghost" icon="crown" title="Imposta il risultato, una sconfitta a tavolino o cancellalo" onClick=${() => setManaging(true)}>Gestisci</${Button}>`}
         </div>
       </div>
       ${racing && mine && html`<${PlayerReport} match=${match} />`}
@@ -331,23 +386,24 @@ function MatchCard({ match, gp, colorsOf }) {
 function RoundsCard({ gp, colorsOf }) {
   const ctx = useLeague();
   const matches = ctx.matchesByGp[gp.number] || [];
-  const byes = byesByRound(gp.pilots || []);
-  const rounds = [...new Set(matches.map((m) => m.round))].sort((a, b) => a - b);
+  const rounds = gpRounds(ctx, gp.number);
   const racing = gp.status === 'racing';
-  const current = racing ? rounds.find((r) => matches.some((m) => m.round === r && m.status !== 'confirmed')) : undefined;
+  const current = racing ? rounds.find((r) => r.matches.some((m) => m.status !== 'confirmed'))?.round : undefined;
   const confirmed = matches.filter((m) => m.status === 'confirmed').length;
   return html`<${Card} title="Turni" icon="swords" actions=${html`<${Badge} tone="outline">${confirmed} di ${matches.length} confermati</${Badge}>`}>
     ${matches.length === 0
-      ? html`<p class="muted mb-0">Nessun match in calendario.</p>`
+      ? html`<p class="muted mb-0">Nessun match ancora.</p>`
       : html`<div class="stack">
           ${rounds.map(
-            (r) => html`<section key=${r} class="stack-sm">
+            (r) => html`<section key=${r.round} class="stack-sm">
               <div class="row-between">
-                <h3 class="mb-0">Turno ${r}</h3>
-                ${r === current && html`<${Badge} tone="accent">in corso</${Badge}>`}
+                <h3 class="mb-0">Turno ${r.round}</h3>
+                ${r.round === current && html`<${Badge} tone="accent">in corso</${Badge}>`}
               </div>
-              ${matches.filter((m) => m.round === r).map((m) => html`<${MatchCard} key=${m.id} match=${m} gp=${gp} colorsOf=${colorsOf} />`)}
-              ${byes[r] && html`<div class="row small muted"><${Icon} name="clock" size=${14} /><span>Riposa:</span><${PlayerChip} pid=${byes[r]} /></div>`}
+              ${r.matches.map((m) => html`<${MatchCard} key=${m.id} match=${m} gp=${gp} colorsOf=${colorsOf} />`)}
+              ${r.byes.map(
+                (pid) => html`<div key=${pid} class="row small muted"><${Icon} name="clock" size=${14} /><span>Riposa:</span><${PlayerChip} pid=${pid} /></div>`
+              )}
             </section>`
           )}
         </div>`}
@@ -358,35 +414,51 @@ function RoundsCard({ gp, colorsOf }) {
   </${Card}>`;
 }
 
-/* ---------------------------------------------------------------- live table */
+/* ---------------------------------------------------------------- live table of the evening */
 
-const DECIDED = {
-  h2h: { mark: 'a', text: 'scontro diretto' },
-  gameDiff: { mark: 'b', text: 'differenza game' },
-  tiebreak: { mark: 'c', text: 'game secco di spareggio' },
-};
+/** The scuderie of a GP evening, each with its decks that raced (`decks`: the deck rows of the results; a deck
+ * nobody picked is not listed: it scores nothing). */
+function TeamsTable({ teams, decks = [], penalized, winners, complete }) {
+  const ctx = useLeague();
+  if (!teams.length) return null;
+  return html`<div class="stack-sm">
+    <h3 class="small muted mb-0" style="text-transform:uppercase;letter-spacing:.06em">Scuderie</h3>
+    <div class="table-wrap">
+      <table class="table table-compact">
+        <tbody>
+          ${teams.map(
+            (t) => html`<tr key=${t.ownerId} class=${t.ownerId === ctx.myPid ? 'is-me' : ''}>
+              <td style="width:44px" class="nowrap">
+                <${Position} n=${t.position} tied=${t.tied} />${complete && winners.includes(t.ownerId) && html` <${Icon} name="trophy" size=${14} title="Scuderia vincitrice del GP" />`}
+              </td>
+              <td>
+                <div class="stack-sm" style="gap:2px;min-width:0">
+                  <${PlayerChip} pid=${t.ownerId} />
+                  <span class="tiny muted">${decks.filter((d) => d.ownerId === t.ownerId).map((d) => ctx.deckName(d.deckId)).join(' · ')}</span>
+                </div>
+              </td>
+              <td class="num nowrap">
+                ${penalized.has(t.ownerId)
+                  ? html`<span class="points">0</span> <${PenaltyMark} />`
+                  : html`<span class="points">${t.points}</span>`}
+              </td>
+            </tr>`
+          )}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
+}
 
 function LiveTable({ gp, colorsOf }) {
   const ctx = useLeague();
-  const table = gpTable(ctx, gp, false);
-  const matches = ctx.matchesByGp[gp.number] || [];
-  const anyResult = matches.some(hasResult);
-  const allConfirmed = matches.length > 0 && matches.every((m) => m.status === 'confirmed');
-  let status = { tone: 'ok', label: 'definitiva' };
-  if (!table.complete || !allConfirmed) status = { tone: 'warn', label: 'provvisoria' };
-  else if (table.pendingTiebreaks.length) status = { tone: 'warn', label: 'spareggio da giocare' };
-  const marks = Object.keys(DECIDED).filter((k) => table.rows.some((r) => r.decidedBy === k));
-  const points = pointsTableFor((gp.pilots || []).length, ctx.settings);
+  const res = gpResults(ctx, gp, false);
+  const status = res.complete ? { tone: 'ok', label: 'definitiva' } : { tone: 'warn', label: 'provvisoria' };
   const penalized = new Set((gp.penalties || []).map((p) => p.pid));
 
-  return html`<${Card} title="Classifica del GP" icon="trophy" actions=${html`<${Badge} tone=${status.tone}>${status.label}</${Badge}>`}>
+  return html`<${Card} title="Classifica della serata" icon="trophy" actions=${html`<${Badge} tone=${status.tone}>${status.label}</${Badge}>`}>
     <div class="stack">
-      ${table.pendingTiebreaks.map(
-        (g) => html`<${Alert} key=${g.pids.join('|')} tone="warn" icon="swords" title=${`Spareggio per il ${ordinal(g.position)} posto`}>
-          <p>${joinNames(inPilotOrder(gp, g.pids).map((pid) => ctx.nameOf(pid)))} sono pari per match vinti e differenza game: giocano un game secco di spareggio, con gli stessi mazzi. Poi un organizzatore registra l’ordine d’arrivo.</p>
-        </${Alert}>`
-      )}
-      ${!anyResult && html`<p class="small muted mb-0">Ancora nessun risultato: la classifica si muove con i primi match.</p>`}
+      ${res.counted === 0 && html`<p class="small muted mb-0">Ancora nessun risultato: la classifica si muove con i primi match.</p>`}
       <div class="table-wrap">
         <table class="table">
           <thead>
@@ -394,38 +466,51 @@ function LiveTable({ gp, colorsOf }) {
               <th>Pos</th>
               <th>Pilota</th>
               <th class="hide-sm">Mazzo</th>
-              <th class="center" title="Match vinti e persi">Match</th>
-              <th class="center hide-sm" title="Game vinti e persi">Game</th>
-              <th class="num" title="Differenza game (vinti meno persi)">Diff.</th>
               <th class="num">Punti</th>
+              <th class="center" title="Match vinti e persi">V-S</th>
+              <th class="num" title="Differenza game (vinti meno persi)">Diff.</th>
+              <th class="center hide-sm" title="Game vinti e persi">Game</th>
             </tr>
           </thead>
           <tbody>
-            ${table.rows.map((r) => {
-              const deckId = gp.deckByPilot ? gp.deckByPilot[r.pid] : null;
-              const decided = DECIDED[r.decidedBy];
+            ${res.pilots.map((r) => {
+              const deckId = r.deckId;
+              const winner = res.complete && res.winners.includes(r.pid) && !penalized.has(r.pid);
               return html`<tr key=${r.pid} class=${r.pid === ctx.myPid ? 'is-me' : ''}>
                 <td class="nowrap">
-                  <${Position} n=${r.position} tied=${r.tied} />${decided && html`<sup class="muted" title=${`Deciso da: ${decided.text}`}>${decided.mark}</sup>`}
+                  <${Position} n=${r.position} tied=${r.tied} />${winner && html` <${Icon} name="trophy" size=${14} title="Vincitore del GP" />`}
                 </td>
-                <td><${PlayerChip} pid=${r.pid} /></td>
+                <td>
+                  <div class="stack-sm" style="gap:2px;min-width:0">
+                    <${PlayerChip} pid=${r.pid} showRole=${false} />
+                    ${r.forfeits > 0 && html`<span class="tiny" style="color:var(--danger)">${plural(r.forfeits, 'sconfitta', 'sconfitte')} a tavolino</span>`}
+                  </div>
+                </td>
                 <td class="hide-sm">${deckId && html`<${DeckChip} deckId=${deckId} colors=${colorsOf(deckId)} showOwner=${false} />`}</td>
-                <td class="center num">${r.matchWins}-${r.matchLosses}</td>
-                <td class="center num hide-sm">${r.gameWins}-${r.gameLosses}</td>
-                <td class="num">${signed(r.gameDiff)}</td>
                 <td class="num nowrap">
                   ${penalized.has(r.pid)
                     ? html`<span class="points">0</span> <${PenaltyMark} />`
-                    : html`<span class="points" title=${r.points == null ? 'Pari merito ancora da risolvere' : undefined}>${r.points == null ? '?' : r.points}</span>`}
+                    : html`<span class="points">${r.points}</span>`}
                 </td>
+                <td class="center num">${r.matchWins}-${r.matchLosses}</td>
+                <td class="num">${signed(r.gameWins - r.gameLosses)}</td>
+                <td class="center num hide-sm">${r.gameWins}-${r.gameLosses}</td>
               </tr>`;
             })}
           </tbody>
         </table>
       </div>
-      ${marks.length > 0 && html`<p class="tiny muted mb-0">${marks.map((k) => `${DECIDED[k].mark} = deciso da ${DECIDED[k].text}`).join(' · ')}</p>`}
+      <${TeamsTable}
+        teams=${res.teams}
+        decks=${res.decks}
+        penalized=${penalized}
+        winners=${res.teamWinners.filter((pid) => !penalized.has(pid))}
+        complete=${res.complete}
+      />
       <p class="tiny muted mb-0">
-        Punti ${points.join('-')}. Conta prima chi vince più match; a pari vittorie lo scontro diretto (se i pari sono due) o la differenza game; se restano pari in tre o più, un game secco di spareggio.
+        Punti per match: ${matchPointsText(res.matchPoints)}; a tavolino 2-0 per chi è presente e 0-2 per chi è assente. Vince il GP chi
+        fa più punti nella serata; a pari punti conta la differenza game, poi la vittoria è condivisa. Le scuderie sommano i punti dei
+        loro mazzi, chiunque li guidi. I risultati contestati non contano finché non si risolvono.
       </p>
     </div>
   </${Card}>`;
@@ -435,68 +520,111 @@ function LiveTable({ gp, colorsOf }) {
 
 function FinalResults({ gp, colorsOf }) {
   const ctx = useLeague();
-  const rows = [...((gp.final && gp.final.rows) || [])].sort((a, b) => a.position - b.position);
+  const final = gp.final || {};
+  const pilots = [...(Array.isArray(final.pilots) ? final.pilots : [])].sort((a, b) => (a.position ?? 999) - (b.position ?? 999));
+  const decks = Array.isArray(final.decks) ? final.decks : [];
+  const teams = [...(Array.isArray(final.teams) ? final.teams : [])].sort((a, b) => (a.position ?? 999) - (b.position ?? 999));
+  const winners = (Array.isArray(final.winners) ? final.winners : []).filter((pid) => typeof pid === 'string');
+  const teamWinners = (Array.isArray(final.teamWinners) ? final.teamWinners : []).filter((pid) => typeof pid === 'string');
   const penalties = gp.penalties || [];
   const penalized = new Set(penalties.map((p) => p.pid));
   const pilotPoints = (r) => (penalized.has(r.pid) ? 0 : r.points);
-  const ownerPoints = (r) => (penalized.has(r.deckOwnerId) ? 0 : r.points);
-  if (!rows.length) {
-    return html`<${Card} title="Risultati finali" icon="trophy"><p class="muted mb-0">La classifica finale non è disponibile.</p></${Card}>`;
+  if (!pilots.length) {
+    return html`<${Card} title="Risultati del GP" icon="trophy"><p class="muted mb-0">I risultati finali non sono disponibili.</p></${Card}>`;
   }
-  const podium = rows.filter((r) => r.position <= 3);
-  return html`<${Card} title="Risultati finali" icon="trophy" tone="accent">
+  const names = (pids) => joinNames(pids.map((pid) => ctx.nameOf(pid)));
+  // A penalized participant does not win the GP (nobody inherits the win).
+  const shownWinners = winners.filter((pid) => !penalized.has(pid));
+  const winnerRows = pilots.filter((r) => shownWinners.includes(r.pid));
+  const shownTeamWinners = teamWinners.filter((pid) => !penalized.has(pid));
+  return html`<${Card} title="Risultati del GP" icon="trophy" tone="accent">
     <div class="stack">
-      <div class="grid-3">
-        ${podium.map(
-          (r) => html`<div
-            key=${r.pid}
-            class=${`card card-flat deck-card${r.position === 1 ? ' card-highlight' : ''}`}
-            style=${`--team:${ctx.colorById[r.pid] || 'var(--border-strong)'}`}
-          >
-            <div class="row-between">
-              <span class="row"><${Position} n=${r.position} />${r.position === 1 && html`<${Icon} name="trophy" title="Vincitore del GP" />`}</span>
-              <span class="nowrap"><span class="stat-value">${pilotPoints(r)}</span><span class="small muted"> pt</span>${penalized.has(r.pid) && html` <${PenaltyMark} />`}</span>
-            </div>
-            <${PlayerChip} pid=${r.pid} avatar />
-            ${r.deckId && html`<${DeckChip} deckId=${r.deckId} colors=${colorsOf(r.deckId)} />`}
-            <span class="tiny muted">Match ${r.matchWins}-${r.matchLosses} · game ${r.gameWins}-${r.gameLosses}</span>
-          </div>`
-        )}
-      </div>
+      ${(shownWinners.length > 0 || shownTeamWinners.length > 0) &&
+      html`<div class="grid-2">
+        ${shownWinners.length > 0 &&
+        html`<div class="trophy-banner">
+          <${Icon} name="trophy" />
+          <div>
+            <div class="trophy-title">${shownWinners.length > 1 ? 'Vincono il GP' : 'Vince il GP'}</div>
+            <div class="trophy-name">${names(shownWinners)}</div>
+            ${winnerRows.length === 1 && winnerRows[0].deckId && html`<div class="small">con ${ctx.deckName(winnerRows[0].deckId)}</div>`}
+          </div>
+        </div>`}
+        ${shownTeamWinners.length > 0 &&
+        html`<div class="trophy-banner">
+          <${Icon} name="crown" />
+          <div>
+            <div class="trophy-title">${shownTeamWinners.length > 1 ? 'Scuderie vincitrici' : 'Scuderia vincitrice'}</div>
+            <div class="trophy-name">${names(shownTeamWinners)}</div>
+          </div>
+        </div>`}
+      </div>`}
       <div class="table-wrap">
         <table class="table table-compact">
           <thead>
             <tr>
               <th>Pos</th>
               <th title="Pilota e mazzo guidato">Pilota</th>
-              <th class="num" title="Punti nel campionato piloti">Pt pilota</th>
-              <th class="num" title="Punti al costruttore del mazzo, nel campionato costruttori">Pt costr.</th>
-              <th class="center hide-sm" title="Match vinti e persi">Match</th>
+              <th class="num" title="Punti nel campionato piloti">Punti</th>
+              <th class="center" title="Match vinti e persi">V-S</th>
+              <th class="num" title="Differenza game">Diff.</th>
+              <th class="center hide-sm" title="Game vinti e persi">Game</th>
             </tr>
           </thead>
           <tbody>
-            ${rows.map(
+            ${pilots.map(
               (r) => html`<tr key=${r.pid} class=${r.pid === ctx.myPid ? 'is-me' : ''}>
-                <td><${Position} n=${r.position} /></td>
+                <td class="nowrap"><${Position} n=${r.position} tied=${r.tied} /></td>
                 <td>
                   <div class="stack-sm" style="gap:2px;min-width:0">
-                    <${PlayerChip} pid=${r.pid} />
+                    <${PlayerChip} pid=${r.pid} showRole=${false} />
                     <span class="small">${r.deckId ? html`<${DeckChip} deckId=${r.deckId} colors=${colorsOf(r.deckId)} showOwner=${false} />` : 'nessun mazzo'}</span>
+                    ${r.forfeits > 0 && html`<span class="tiny" style="color:var(--danger)">${plural(r.forfeits, 'sconfitta', 'sconfitte')} a tavolino</span>`}
                   </div>
                 </td>
                 <td class="num nowrap"><span class="points">${pilotPoints(r)}</span>${penalized.has(r.pid) && html` <${PenaltyMark} />`}</td>
-                <td class="num nowrap">
-                  ${r.deckOwnerId
-                    ? html`<span class="points">${ownerPoints(r)}</span>${penalized.has(r.deckOwnerId) && html` <${PenaltyMark} />`}
-                        <div class="tiny muted" title="Costruttore del mazzo">${ctx.nameOf(r.deckOwnerId)}</div>`
-                    : '—'}
-                </td>
-                <td class="center num hide-sm">${r.matchWins}-${r.matchLosses}</td>
+                <td class="center num">${r.matchWins}-${r.matchLosses}</td>
+                <td class="num">${signed((r.gameWins || 0) - (r.gameLosses || 0))}</td>
+                <td class="center num hide-sm">${r.gameWins}-${r.gameLosses}</td>
               </tr>`
             )}
           </tbody>
         </table>
       </div>
+      ${decks.length > 0 &&
+      html`<div class="stack-sm">
+        <h3 class="small muted mb-0" style="text-transform:uppercase;letter-spacing:.06em">Mazzi</h3>
+        <div class="table-wrap">
+          <table class="table table-compact">
+            <thead>
+              <tr>
+                <th>Mazzo</th>
+                <th class="hide-sm">Pilota</th>
+                <th class="center" title="Match vinti e persi">V-S</th>
+                <th class="num" title="Punti al costruttore del mazzo, nel campionato costruttori">Punti</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${decks.map(
+                (d) => html`<tr key=${d.deckId} class=${d.ownerId === ctx.myPid ? 'is-me' : ''}>
+                  <td>
+                    <div class="stack-sm" style="gap:2px;min-width:0">
+                      <${DeckChip} deckId=${d.deckId} colors=${colorsOf(d.deckId)} />
+                      <span class="tiny muted show-sm">guidato da ${ctx.nameOf(d.pilotId)}</span>
+                    </div>
+                  </td>
+                  <td class="hide-sm"><${PlayerChip} pid=${d.pilotId} /></td>
+                  <td class="center num">${d.matchWins}-${d.matchLosses}</td>
+                  <td class="num nowrap">
+                    <span class="points">${penalized.has(d.ownerId) ? 0 : d.points}</span>${penalized.has(d.ownerId) && html` <${PenaltyMark} />`}
+                  </td>
+                </tr>`
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>`}
+      <${TeamsTable} teams=${teams} decks=${decks} penalized=${penalized} winners=${shownTeamWinners} complete=${true} />
       ${penalties.length > 0 &&
       html`<${Alert} tone="danger" icon="shield" title="Penalità di fair play">
         <ul style="margin:0;padding-left:18px">
@@ -505,7 +633,10 @@ function FinalResults({ gp, colorsOf }) {
           )}
         </ul>
       </${Alert}>`}
-      <p class="tiny muted mb-0">Gli stessi punti del pilota vanno al costruttore del mazzo che ha guidato. I mazzi che nessuno ha scelto non fanno punti.</p>
+      <p class="tiny muted mb-0">
+        Punti per match: ${matchPointsText(final.matchPoints || ctx.settings.matchPoints)}. Gli stessi punti del pilota vanno al costruttore
+        del mazzo che ha guidato; i mazzi che non corrono non fanno punti in questo GP.
+      </p>
     </div>
   </${Card}>`;
 }
@@ -515,20 +646,25 @@ function FinalResults({ gp, colorsOf }) {
 function PilotsCard({ gp, colorsOf, listOf }) {
   const ctx = useLeague();
   const pilots = gp.pilots || [];
+  const ordered = [...ctx.participants.map((p) => p.id).filter((id) => pilots.includes(id)), ...pilots.filter((id) => !ctx.participantsById[id])];
   return html`<${Card} title="Piloti e mazzi" icon="users">
     ${pilots.length === 0
       ? html`<p class="muted mb-0">Nessun pilota.</p>`
       : html`<div class="grid-auto">
-          ${pilots.map((pid, i) => {
-            const deckId = gp.deckByPilot ? gp.deckByPilot[pid] : null;
+          ${ordered.map((pid) => {
+            const deckId = ctx.deckOf(gp.number, pid);
             const ownerId = deckId ? ctx.ownerOfDeck(deckId) : null;
             const list = deckId && pid === ctx.myPid ? listOf(deckId) : null;
+            const inactive = ctx.participantsById[pid]?.active === false;
             return html`<div key=${pid} class="card card-flat deck-card" style=${`--team:${ctx.colorById[pid] || 'var(--border-strong)'}`}>
               <div class="row-between">
-                <span class="row" style="min-width:0"><span class="pick-num" title=${`Pilota ${i + 1}`}>${i + 1}</span><${PlayerChip} pid=${pid} /></span>
-                ${ownerId &&
-                ownerId === pid &&
-                html`<${Badge} tone="info" title="Guida un suo mazzo: prende i punti in entrambe le classifiche">mazzo suo</${Badge}>`}
+                <${PlayerChip} pid=${pid} />
+                <span class="row" style="gap:4px">
+                  ${ownerId &&
+                  ownerId === pid &&
+                  html`<${Badge} tone="info" title="Guida un suo mazzo: prende i punti in entrambe le classifiche">mazzo suo</${Badge}>`}
+                  ${inactive && html`<${Badge} tone="danger">ritirato</${Badge}>`}
+                </span>
               </div>
               ${deckId ? html`<${DeckChip} deckId=${deckId} colors=${colorsOf(deckId)} />` : html`<span class="small muted">Nessun mazzo</span>`}
               ${list && html`<div><${CopyListButton} list=${list} label="Copia la lista per Endstep" /></div>`}
@@ -543,21 +679,31 @@ function PilotsCard({ gp, colorsOf, listOf }) {
 function MyRaceCard({ gp, colorsOf, listOf }) {
   const ctx = useLeague();
   const me = ctx.myPid;
+  const n = gp.number;
   if (!me || !(gp.pilots || []).includes(me)) return null;
-  const deckId = gp.deckByPilot ? gp.deckByPilot[me] : null;
+  const deckId = ctx.deckOf(n, me);
   const list = deckId ? listOf(deckId) : null;
-  const mine = (ctx.matchesByGp[gp.number] || []).filter((m) => m.p1 === me || m.p2 === me);
-  const toConfirm = mine.find((m) => !m.adminResult && reportOf(m, opponentOf(m, me)) && !reportOf(m, me));
-  const disputed = mine.find((m) => m.status === 'disputed' && !m.adminResult);
-  const next = mine.find((m) => m.status === 'pending');
+  const rounds = pilotRounds(ctx, n, me);
+  const mine = rounds.filter((r) => r.match);
+  const forfeited = (m) => forfeitOf(m).length > 0;
+  const toConfirm = mine.find((r) => !r.match.adminResult && !forfeited(r.match) && reportOf(r.match, r.opponent) && !reportOf(r.match, me));
+  const disputed = mine.find((r) => r.match.status === 'disputed' && !r.match.adminResult);
+  const next = mine.find((r) => r.match.status === 'pending');
+  // The round being played: the first one with a match still to confirm.
+  const currentRound = gpRounds(ctx, n).find((r) => r.matches.some((m) => m.status !== 'confirmed'))?.round;
+  const resting = currentRound != null && rounds.some((r) => r.bye && r.round === currentRound);
+  const lost = mine.filter((r) => forfeitOf(r.match).includes(me)).length;
+
+  const versus = (r) =>
+    html`${ctx.nameOf(r.opponent)} guida ${r.oppDeckId ? html`<${DeckChip} deckId=${r.oppDeckId} colors=${colorsOf(r.oppDeckId)} />` : 'il suo mazzo'}.`;
 
   let a;
   if (toConfirm) {
     a = {
       tone: 'accent',
       icon: 'check',
-      match: toConfirm,
-      title: `Conferma il risultato contro ${ctx.nameOf(opponentOf(toConfirm, me))}`,
+      match: toConfirm.match,
+      title: `Conferma il risultato contro ${ctx.nameOf(toConfirm.opponent)}`,
       text: 'Il tuo avversario ha segnato il risultato: controllalo e confermalo.',
       cta: 'Vai al match',
     };
@@ -565,24 +711,46 @@ function MyRaceCard({ gp, colorsOf, listOf }) {
     a = {
       tone: 'warn',
       icon: 'alert',
-      match: disputed,
-      title: `Risultato contestato con ${ctx.nameOf(opponentOf(disputed, me))}`,
+      match: disputed.match,
+      title: `Risultato contestato con ${ctx.nameOf(disputed.opponent)}`,
       text: 'I due risultati segnati non coincidono: correggete il vostro o chiedete a un organizzatore.',
       cta: 'Vai al match',
     };
+  } else if (resting && !next) {
+    a = {
+      tone: 'info',
+      icon: 'clock',
+      match: null,
+      title: `Turno ${currentRound}: riposi`,
+      text: 'Chi riposa vince il match 2-0. Il turno successivo si genera quando finisce questo.',
+    };
   } else if (next) {
-    const opp = opponentOf(next, me);
-    const oppDeck = gp.deckByPilot ? gp.deckByPilot[opp] : null;
     a = {
       tone: 'accent',
       icon: 'swords',
-      match: next,
-      title: `Turno ${next.round}: contro ${ctx.nameOf(opp)}`,
-      text: html`${ctx.nameOf(opp)} guida ${oppDeck ? html`<${DeckChip} deckId=${oppDeck} colors=${colorsOf(oppDeck)} />` : 'un mazzo'}. Al meglio di tre game: segna il risultato appena finite.`,
+      match: next.match,
+      title: `Turno ${next.round}: contro ${ctx.nameOf(next.opponent)}`,
+      text: html`${versus(next)} Al meglio di tre game: segna il risultato appena finite.`,
       cta: 'Segna il risultato',
     };
+  } else if ((gp.absent || []).includes(me)) {
+    a = {
+      tone: 'warn',
+      icon: 'alert',
+      match: null,
+      title: 'Risulti assente',
+      text: `Non entri negli accoppiamenti dei prossimi turni${lost > 0 ? ` e hai perso a tavolino ${plural(lost, 'match', 'match')}` : ''}. Se c’è un errore, parlane con un organizzatore.`,
+    };
   } else {
-    a = { tone: 'ok', icon: 'check-circle', match: null, title: 'Hai giocato tutti i tuoi match', text: 'Attendi gli ultimi risultati e la chiusura del GP.' };
+    a = {
+      tone: 'ok',
+      icon: 'check-circle',
+      match: null,
+      title: 'Nessun match da giocare adesso',
+      text: `Attendi gli ultimi risultati: poi l’organizzatore genera il turno successivo o chiude il GP.${
+        lost > 0 ? ` In questo GP hai perso a tavolino ${plural(lost, 'match', 'match')}.` : ''
+      }`,
+    };
   }
 
   const alert = html`<${Alert}
@@ -595,7 +763,7 @@ function MyRaceCard({ gp, colorsOf, listOf }) {
     <p>${a.text}</p>
     ${deckId &&
     html`<div class="row small">
-      <span>Il tuo mazzo:</span>
+      <span>Guidi</span>
       <${DeckChip} deckId=${deckId} colors=${colorsOf(deckId)} />
       ${list && html`<${CopyListButton} list=${list} label="Copia la lista per Endstep" />`}
     </div>`}
@@ -617,12 +785,13 @@ export function RaceSection({ gp }) {
   `;
 }
 
-/** Results of a completed GP: final table (frozen), rounds and pilots. */
+/** Results of a completed GP: final results (frozen), rounds and pilots. */
 export function CompletedSection({ gp }) {
   const ctx = useLeague();
   const { listOf, colorsOf } = useGpLists(raceDecks(ctx, gp), gp.number);
+  const final = gp.final && Array.isArray(gp.final.pilots);
   return html`
-    ${gp.final ? html`<${FinalResults} gp=${gp} colorsOf=${colorsOf} />` : html`<${LiveTable} gp=${gp} colorsOf=${colorsOf} />`}
+    ${final ? html`<${FinalResults} gp=${gp} colorsOf=${colorsOf} />` : html`<${LiveTable} gp=${gp} colorsOf=${colorsOf} />`}
     <${RoundsCard} gp=${gp} colorsOf=${colorsOf} />
     <${PilotsCard} gp=${gp} listOf=${listOf} colorsOf=${colorsOf} />
   `;

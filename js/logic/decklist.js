@@ -313,3 +313,30 @@ export function countCards(entries) {
   for (const entry of Array.isArray(entries) ? entries : []) total += positiveQty(entry && entry.qty);
   return total;
 }
+
+/**
+ * True for a well-formed list entry: an object with a non-blank string `name` and a positive (safe) integer `qty`.
+ * The app writes only such entries, but the security rules can check only that `main` and `side` are lists: the
+ * store returns only these (api.getDecklist) and the helpers that run during render skip anything else.
+ * @param {unknown} entry
+ * @returns {boolean}
+ */
+export function isCardEntry(entry) {
+  return (
+    !!entry &&
+    typeof entry === 'object' &&
+    typeof entry.name === 'string' &&
+    entry.name.trim() !== '' &&
+    Number.isSafeInteger(entry.qty) &&
+    entry.qty > 0
+  );
+}
+
+/**
+ * The entries of a list zone that pass isCardEntry, in their order ([] when `entries` is not an array).
+ * @param {unknown} entries
+ * @returns {CardEntry[]}
+ */
+export function cardEntries(entries) {
+  return Array.isArray(entries) ? entries.filter(isCardEntry) : [];
+}

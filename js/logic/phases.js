@@ -2,18 +2,34 @@
 // Pure module: no DOM, no network, no clock (`now` is always a parameter), inputs are never mutated.
 
 /**
- * Italian labels of the GP statuses, in phase order (Sviluppo → Draft → Gara → Concluso).
+ * Italian labels of the GP statuses, in phase order (Sviluppo → Draft → Gara → Punti; GP 1's development is the
+ * delivery of the decks, «Consegna»: see gpStatusLabel).
  * @type {Readonly<{ development: string, draft: string, racing: string, completed: string }>}
  */
 export const GP_STATUS_LABELS = Object.freeze({
   development: 'Sviluppo',
   draft: 'Draft',
   racing: 'Gara',
-  completed: 'Concluso',
+  completed: 'Punti',
 });
 
 /**
- * A fresh GP document in the development phase, with every field of the Gp model initialised.
+ * The Italian label of a GP status: «Consegna» for the development of GP 1 (the decks are delivered), «Sviluppo»
+ * from GP 2 on, then «Draft», «Gara» and «Punti»; an unknown status gives ''.
+ * @param {string} status
+ * @param {number} [gpNumber]
+ * @returns {string}
+ */
+export function gpStatusLabel(status, gpNumber) {
+  if (status === 'development' && Number(gpNumber) === 1) return 'Consegna';
+  return Object.prototype.hasOwnProperty.call(GP_STATUS_LABELS, status) ? GP_STATUS_LABELS[status] : '';
+}
+
+/**
+ * A fresh GP document in the development phase, with every field of the Gp model initialised. The draft start
+ * fills the draft fields (draftOrder, dice, orderMethod, draftDecks, driven), every pick extends `picks` and
+ * `pickedDeckIds`, the race start freezes `pilots` and `deckByPilot` from the picks, every Swiss round may add a
+ * bye to `byes` (round → pilot), `absent` lists the pilots who left the evening and the completion freezes `final`.
  * @param {number} number GP number (1-based; numeric strings are accepted)
  * @returns {Object} Gp
  * @throws {Error} (Italian) when `number` is not a positive integer
@@ -29,11 +45,14 @@ export function newGpDoc(number) {
     draftOrder: [],
     dice: null,
     orderMethod: null,
+    draftDecks: [],
+    driven: {},
     picks: [],
     pickedDeckIds: [],
     pilots: [],
     deckByPilot: {},
-    tiebreaks: [],
+    byes: {},
+    absent: [],
     penalties: [],
     final: null,
     startedAt: null,
@@ -72,6 +91,15 @@ export function effectiveVersion(deck, gpNumber) {
     if (best === null || n > best) best = n;
   }
   return best;
+}
+
+/**
+ * Why a constructor who withdrew (participant `active: false`) cannot deliver lists any more: only organizers
+ * can (REGOLAMENTO, Ritiri: their decks stay in the draft with the last list delivered).
+ * @returns {string} Italian message
+ */
+export function withdrawnListsReason() {
+  return 'Hai lasciato il campionato: i tuoi mazzi restano nel draft con l’ultima lista consegnata. Può cambiarla solo un organizzatore.';
 }
 
 /**
