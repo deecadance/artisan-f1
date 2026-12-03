@@ -5,9 +5,15 @@ rules_version = '2';
 // They allow exactly the reads and writes of js/store/api.js and deny everything else.
 // - Organizers (leagues/{lid}.adminUids) are trusted with their league: their writes are checked for the
 //   fields api.js writes, their types and the immutable fields, not for the tournament phases (api.js does).
+//   The exception is what a tab still running the first version of the app (round robin, no forfeits) could
+//   write: it creates no GP or match of the old shape, a write that keeps a forfeit must record it (that
+//   version's result and clear leave `forfeit` as it is) and a completed GP's results must have the new shape
+//   (not that version's { pointsTable, rows }).
 // - Players are held to the rulebook: decks and lists only their own, lists (with their Moxfield link and the
-//   salt of their fingerprint) hidden until the reveal, no new decks after the GP 1 reveal, picks only in
-//   their turn of the draft, results only for their own matches.
+//   salt of their fingerprint) hidden until the reveal, no new decks after the GP 1 reveal, no new lists from a
+//   constructor who withdrew (their decks race with the last list delivered), in the draft only their own pick
+//   in their turn among the decks still free (not one they drove in an earlier GP, unless every free deck is),
+//   results only for their own matches and never on a forfeit.
 //
 // Conventions:
 // - Creates and updates check the organizer with getAfter(league), so the documents written by the
@@ -18,9 +24,13 @@ rules_version = '2';
 //   units, so the same maximum lengths hold (minimums are relaxed to "not empty").
 // - Document reads (get/getAfter/exists) are limited to 10 per write and 20 per batch or transaction, and
 //   Firestore only says repeated reads "may be cached". Every organizer write reads the league once, so a
-//   batch of organizer writes must stay within 20 writes: startRace deletes stale matches in batches of 19,
-//   writes its matches in batches of 5 (a match create is the heaviest check) and then the GP, deleteLeague
-//   deletes in batches of 19 documents. The other batches of api.js read at most 6 documents.
+//   batch of organizer writes must stay within 20 writes: startRace and pairNextRound delete stale matches in
+//   batches of 19 and write the matches of a round in batches of 4 (a match create is the heaviest check), then
+//   the GP; deleteLeague deletes in batches of 19 documents. The other batches of api.js read at most 8
+//   documents, counted per write (saveDecklist: four for the list, four for its receipt). A pilot's pick reads
+//   nothing: the decks in the draft and the decks each pilot drove are copied into the GP by startDraft.
+// - Settings of leagues created by the first version may have pointsByPilots and no matchPoints or roundsPerGp
+//   (normalizeSettings in settings.js gives the defaults).
 //
 // Keep in sync with js/store/api.js and check with "bash scripts/test-rules.sh" (and its "mutations" mode,
 // tests/rules). Publish from the Firebase console (Firestore, Rules tab) or with
@@ -128,10 +138,15 @@ service cloud.firestore {
 
     // ======================================================================== leagues
 
+    // League settings: the numbers these rules rely on, the match points (won 2-0, won 2-1, lost 1-2, lost 0-2)
+    // and the Swiss rounds of a GP when present: settings of leagues created before them have none
+    // (normalizeSettings in settings.js gives the defaults), and may still have pointsByPilots.
     function isSettings(s) {
       return s is map
         && s.gpCount is int && s.gpCount >= 1
-        && s.decksPerConstructor is int && s.decksPerConstructor >= 1;
+        && s.decksPerConstructor is int && s.decksPerConstructor >= 1
+        && (!('matchPoints' in s) || (s.matchPoints is list && s.matchPoints.size() == 4))
+        && (!('roundsPerGp' in s) || (s.roundsPerGp is int && s.roundsPerGp >= 1));
     }
 
     // createLeague: the creator is the owner and the only organizer; the season starts at GP 1 with
@@ -150,8 +165,8 @@ service cloud.firestore {
         && isSettings(d.settings);
     }
 
-    // updateLeague, completeGp and reopenGp (organizers): ownerUid and createdAt never change; adminUids
-    // changes only by the owner and keeps the owner.
+    // updateLeague, completeGp and reopenGp (organizers): ownerUid and createdAt never change; adminUids changes
+    // only by the owner and keeps the owner.
     function isLeagueUpdate() {
       let before = resource.data;
       let after = request.resource.data;
@@ -180,10 +195,9 @@ service cloud.firestore {
         && (!d.isConstructor || d.joinedGp == 1);
     }
 
-    // joinLeague (batch with joinRequests/{uid}): the league is active and open, the code written by the
-    // same batch equals the secret invite code, joinedGp is the current GP while it is in development (else
-    // the next one, within the season) and the constructor role is only possible before the GP 1 lists are
-    // public.
+    // joinLeague (batch with joinRequests/{uid}): the league is active and open, the code written by the same
+    // batch equals the secret invite code, joinedGp is the current GP while it is in development (else the next
+    // one, within the season) and the constructor role is only possible before the GP 1 lists are public.
     function isSelfJoin(lid, uid, d) {
       let league = leagueAfter(lid);
       let current = gpNow(lid, string(league.currentGp));
@@ -216,7 +230,7 @@ service cloud.firestore {
     // ======================================================================== decks
 
     // saveDeckMeta (create): id `${ownerId}_${slot}`, slot within decksPerConstructor, owner a constructor
-    // of the league; an organizer creates any constructor's decks, a constructor their own only until the GP 1
+    // of the league: an organizer creates any constructor's decks, a constructor their own only until the GP 1
     // lists are public (a later deck would be built knowing every published list).
     function isNewDeck(lid, deckId, d) {
       let league = leagueAfter(lid);
@@ -259,8 +273,9 @@ service cloud.firestore {
       return gp == '1' || deck.submissions.size() > (gp in deck.submissions ? 1 : 0);
     }
 
-    // saveDecklist by the deck owner (batch with the decklist): only the receipt of the current GP
-    // changes, while that GP accepts lists, and it matches the list written by the same batch.
+    // saveDecklist by the deck owner (batch with the decklist), not withdrawn (the decks of a constructor who
+    // withdrew race with the last list delivered): only the receipt of the current GP changes, while that GP
+    // accepts lists, and it matches the list written by the same batch.
     function isOwnSubmission(lid, deckId) {
       let before = resource.data;
       let after = request.resource.data;
@@ -271,6 +286,7 @@ service cloud.firestore {
         && changesOnly(['submissions'])
         && after.submissions.diff(before.submissions).affectedKeys().hasOnly([gp])
         && league.status == 'active'
+        && participantNow(lid, before.ownerId).get('active', true) == true
         && hasEarlierVersion(before, gp)
         && acceptsLists(gpNow(lid, gp))
         && hasExactly(entry, ['fingerprint', 'at', 'changes', 'mainCount', 'sideCount', 'by'])
@@ -293,8 +309,9 @@ service cloud.firestore {
 
     // saveDecklist: id `${deckId}_${gp}`, ownerId of the deck, submitted now by the writer, with the
     // version's Moxfield link ('' or a deck link) and the salt of its fingerprint (both hidden like the list);
-    // organizers at any time, the deck owner only for the current GP while it accepts lists and, from GP 2 on,
-    // for a deck that already has a list of an earlier GP.
+    // organizers at any time, the deck owner only while not withdrawn (participant active: the decks of a
+    // constructor who withdrew race with the last list delivered), for the current GP while it accepts lists
+    // and, from GP 2 on, for a deck that already has a list of an earlier GP.
     function isDecklistWrite(lid, listId) {
       let d = request.resource.data;
       let league = leagueAfter(lid);
@@ -317,6 +334,7 @@ service cloud.firestore {
         && d.submittedAt == request.time
         && (isAdminIn(league)
           || (isUser(deck.ownerId)
+            && participantNow(lid, deck.ownerId).get('active', true) == true
             && league.status == 'active'
             && d.gp == league.currentGp
             && hasEarlierVersion(deck, string(d.gp))
@@ -328,38 +346,48 @@ service cloud.firestore {
     // newGpDoc (phases.js): GP 1 with the league, GP n+1 when GP n is completed.
     function isNewGp(n, d) {
       return n.matches('^[1-9][0-9]{0,2}$')
-        && hasExactly(d, ['number', 'status', 'date', 'revealAt', 'draftOrder', 'dice', 'orderMethod', 'picks',
-          'pickedDeckIds', 'pilots', 'deckByPilot', 'tiebreaks', 'penalties', 'final', 'startedAt',
-          'completedAt'])
+        && hasExactly(d, ['number', 'status', 'date', 'revealAt', 'draftOrder', 'dice', 'orderMethod',
+          'draftDecks', 'driven', 'picks', 'pickedDeckIds', 'pilots', 'deckByPilot', 'byes', 'absent', 'penalties',
+          'final', 'startedAt', 'completedAt'])
         && d.number == int(n)
         && d.status == 'development'
         && d.revealAt == null
         && d.draftOrder is list && d.draftOrder.size() == 0
+        && d.draftDecks is list && d.draftDecks.size() == 0
+        && d.driven is map && d.driven.size() == 0
         && d.picks is list && d.picks.size() == 0
-        && d.pickedDeckIds is list && d.pickedDeckIds.size() == 0;
+        && d.pickedDeckIds is list && d.pickedDeckIds.size() == 0
+        && d.pilots is list && d.pilots.size() == 0
+        && d.deckByPilot is map && d.deckByPilot.size() == 0
+        && d.byes is map && d.byes.size() == 0
+        && d.absent is list && d.absent.size() == 0
+        && d.penalties is list && d.penalties.size() == 0
+        && d.final == null;
     }
 
-    // Organizer updates (setGpSchedule, startDraft, picks for any pilot, undoLastPick, startRace,
-    // setTiebreak, penalties, completeGp, reopenGp): the number never changes, revealAt stays a Timestamp
-    // or null.
+    // Organizer updates (setGpSchedule, startDraft, picks for any pilot, undoLastPick, startRace, pairNextRound,
+    // markAbsent, markPresent, penalties, completeGp, reopenGp): the number never changes, revealAt stays a
+    // Timestamp or null, the results (final) are null or those of completeGp (computeGpResults in scoring.js,
+    // with its pilots rows; not the { pointsTable, rows } of the first version).
     function isAdminGpUpdate() {
       let after = request.resource.data;
       return after.number == resource.data.number
         && after.status in ['development', 'draft', 'racing', 'completed']
         && (after.get('revealAt', null) == null || after.revealAt is timestamp)
-        && after.draftOrder is list
-        && after.picks is list
-        && after.pickedDeckIds is list;
+        && (after.get('final', null) == null || after.final.get('pilots', null) is list);
     }
 
-    // makePick by the pilot on turn, for themselves: exactly one pick appended to picks and pickedDeckIds;
-    // the deck is in the league, active, has a list, is not picked yet and is not the deck the pilot played
-    // in the previous GP.
-    function isOwnPick(lid, n) {
+    // makePick by the pilot on turn, for themselves: exactly one pick appended to picks and pickedDeckIds; the
+    // deck is still free (in draftDecks, the decks of the draft written by startDraft, and not picked yet) and
+    // not one the pilot drove in an earlier GP (driven, also written by startDraft), unless every free deck is
+    // (allowedDecks in draft.js).
+    function isOwnPick() {
       let before = resource.data;
       let after = request.resource.data;
       let turn = before.picks.size();
       let pick = after.picks[turn];
+      let free = before.draftDecks.toSet().difference(before.pickedDeckIds.toSet());
+      let fresh = free.difference(before.driven.get(request.auth.uid, []).toSet());
       return before.status == 'draft'
         && changesOnly(['picks', 'pickedDeckIds'])
         && turn < before.draftOrder.size()
@@ -371,47 +399,49 @@ service cloud.firestore {
         && pick.by == request.auth.uid
         && pick.at is number
         && pick.deckId is string
-        && !(pick.deckId in before.pickedDeckIds)
-        && isDraftable(deckNow(lid, pick.deckId))
-        && (n == '1' || !playedBy(gpNow(lid, string(int(n) - 1)), pick.deckId));
-    }
-
-    // Not withdrawn and with a list. While GP n is in draft it is the current GP, so every list version
-    // of a deck is for a GP <= n.
-    function isDraftable(deck) {
-      return deck.get('active', true) != false && 'submissions' in deck && deck.submissions.size() > 0;
-    }
-
-    // The signed-in pilot played this deck in that GP (deckByPilot is frozen when the race starts).
-    function playedBy(gp, deckId) {
-      return 'deckByPilot' in gp && gp.deckByPilot.get(request.auth.uid, null) == deckId;
+        && pick.deckId in free
+        && (pick.deckId in fresh || fresh.size() == 0);
     }
 
     // ======================================================================== matches
 
-    // buildMatches (schedule.js) as startRace writes it: id `g${gp}-r${round}-${table}`, no result yet.
+    // writeRound (api.js, pairings of swiss.js) as startRace and pairNextRound write it: id
+    // `g${gp}-r${round}-${table}`, the decks d1/d2 the two pilots drive, no result yet and no forfeit.
     function isNewMatch(mid, d) {
-      return hasExactly(d, ['gp', 'round', 'table', 'p1', 'p2', 'g1', 'g2', 'status', 'reports', 'adminResult',
-          'confirmedAt', 'updatedAt', 'updatedBy'])
+      return hasExactly(d, ['gp', 'round', 'table', 'p1', 'p2', 'd1', 'd2', 'g1', 'g2', 'status', 'reports',
+          'adminResult', 'forfeit', 'confirmedAt', 'updatedAt', 'updatedBy'])
         && d.gp is int && d.round is int && d.table is string
         && mid == 'g' + string(d.gp) + '-r' + string(d.round) + '-' + d.table
         && d.p1 is string && d.p2 is string && d.p1 != d.p2
+        && d.d1 is string && d.d2 is string
         && d.g1 == null && d.g2 == null
         && d.status == 'pending'
         && d.reports is map && d.reports.size() == 0
-        && d.adminResult == null;
+        && d.adminResult == null
+        && d.forfeit == null;
     }
 
-    // adminSetResult, clearResult and reports on behalf of a player (organizers): players, GP, round and
-    // table never change.
+    // adminSetResult, setForfeit, markAbsent, clearResult and reports on behalf of a player (organizers):
+    // players, decks, GP, round and table never change; a forfeit lists one or both players of the match. A
+    // write that keeps a forfeit is a confirmed result whose adminResult, if any, records that forfeit (setForfeit,
+    // markAbsent; adminSetResult and clearResult remove the forfeit): the result and the clear of the previous
+    // app, which leave `forfeit` as it is, are refused.
     function isAdminMatchUpdate() {
-      return changesOnly(['g1', 'g2', 'status', 'reports', 'adminResult', 'confirmedAt', 'updatedAt', 'updatedBy'])
-        && request.resource.data.status in ['pending', 'reported', 'confirmed', 'disputed']
-        && request.resource.data.reports is map;
+      let after = request.resource.data;
+      return changesOnly(['g1', 'g2', 'status', 'reports', 'adminResult', 'forfeit', 'confirmedAt', 'updatedAt',
+          'updatedBy'])
+        && after.status in ['pending', 'reported', 'confirmed', 'disputed']
+        && after.reports is map
+        && (after.get('forfeit', null) == null
+          || (after.forfeit is list && after.forfeit.size() >= 1 && after.forfeit.size() <= 2
+            && after.forfeit.hasOnly([resource.data.p1, resource.data.p2])))
+        && (resource.data.get('forfeit', null) == null || after.get('forfeit', null) == null
+          || (after.status == 'confirmed'
+            && (after.get('adminResult', null) == null || after.adminResult.get('forfeit', null) == after.forfeit)));
     }
 
-    // reportResult by a player of the match while its GP is racing: only their own report changes and the
-    // result follows from the reports as applyReport (results.js) computes it.
+    // reportResult by a player of the match while its GP is racing, never on a forfeit: only their own report
+    // changes and the result follows from the reports as applyReport (results.js) computes it.
     function isOwnReport(lid) {
       let before = resource.data;
       let after = request.resource.data;
@@ -419,6 +449,7 @@ service cloud.firestore {
       let mine = after.reports[me];
       let opponent = me == before.p1 ? before.p2 : before.p1;
       return (me == before.p1 || me == before.p2)
+        && before.get('forfeit', null) == null
         && changesOnly(['reports', 'g1', 'g2', 'status', 'confirmedAt', 'updatedAt', 'updatedBy'])
         && after.reports.diff(before.reports).affectedKeys().hasOnly([me])
         && hasExactly(mine, ['g1', 'g2', 'at', 'by'])
@@ -504,8 +535,8 @@ service cloud.firestore {
       }
 
       // participants/{pid}: public. Created by organizers (managed 'm_' participants, or themselves in
-      // createLeague) or by self-join with the invite code; renamed by the participant; otherwise changed
-      // and deleted by organizers.
+      // createLeague and joinLeague) or by self-join with the invite code; renamed by the participant; otherwise
+      // changed and deleted by organizers.
       match /participants/{pid} {
         allow read: if true;
         allow create: if isNewParticipant(request.resource.data)
@@ -523,8 +554,8 @@ service cloud.firestore {
       }
 
       // decks/{deckId}: public (name, owner and the receipts of the list versions; no link to the hidden list).
-      // Created and renamed by their owner (a constructor) or organizers; the owner adds the receipt of each
-      // list version; organizers also withdraw and delete them.
+      // Created and renamed by their owner (a constructor) or organizers; the owner adds the receipt of each list
+      // version; organizers also withdraw and delete them.
       match /decks/{deckId} {
         allow read: if true;
         allow create: if isNewDeck(lid, deckId, request.resource.data);
@@ -550,12 +581,13 @@ service cloud.firestore {
       match /gps/{n} {
         allow read: if true;
         allow create: if isAdminAfter(lid) && isNewGp(n, request.resource.data);
-        allow update: if (isAdminAfter(lid) && isAdminGpUpdate()) || (signedIn() && isOwnPick(lid, n));
+        allow update: if (isAdminAfter(lid) && isAdminGpUpdate()) || (signedIn() && isOwnPick());
         allow delete: if isAdminNow(lid);
       }
 
-      // matches/{mid}: public. Created by startRace and corrected by organizers; a player only reports the
-      // result of their own match while its GP is racing.
+      // matches/{mid}: public. Created by startRace and pairNextRound (which also deletes the matches of a
+      // round paired again) and corrected by organizers (results and forfeits); a player only reports the result
+      // of their own match while its GP is racing.
       match /matches/{mid} {
         allow read: if true;
         allow create: if isAdminAfter(lid) && isNewMatch(mid, request.resource.data);
